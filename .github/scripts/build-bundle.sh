@@ -2,9 +2,11 @@
 set -Eeuo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "${repo_root}/config/versions.env"
+include_lab="${INCLUDE_LAB:-false}"
+[[ ${include_lab} == true || ${include_lab} == false ]] || { echo 'INCLUDE_LAB must be true or false' >&2; exit 2; }
 out_dir="${1:-${repo_root}/dist/k8s-airgap-${KUBERNETES_VERSION}-debian12-amd64}"
 [[ ! -e "${out_dir}" ]] || { echo "Use a new output directory: ${out_dir}" >&2; exit 1; }
-for tool in curl tar sha256sum crane docker gzip zstd python3; do
+for tool in curl tar sha256sum docker gzip zstd python3 git; do
   command -v "${tool}" >/dev/null || { echo "Missing ${tool}" >&2; exit 1; }
 done
 mkdir -p "${out_dir}"
@@ -18,23 +20,25 @@ manifests="${out_dir}/deploy/platform/manifests"
 mkdir -p "${tools_dir}" "${images_dir}" "${groups}" "${charts}" "${manifests}" "${out_dir}/packages"
 mkdir -p "${out_dir}/deploy"
 # Local VM source images are supplied separately, not copied into the bundle.
-tar -C "${repo_root}/deploy" --exclude='./infrastructure/vms/vm' -cf - . | \
-  tar -C "${out_dir}/deploy" -xf -
-# Only versioned configuration is shipped; never package local credentials/inventory.
-find "${out_dir}/deploy" -type f \( -name '.env' -o -name 'hosts.yml' \) -delete
-cp -R "${repo_root}/config" "${out_dir}/config"
+# Package only files tracked by Git, not local credentials, images or inventory.
+git -C "${repo_root}" ls-files -z -- deploy config docs README.md | \
+  tar -C "${repo_root}" --null -T - -cf - | tar -C "${out_dir}" -xf -
 cp "${repo_root}/config/versions.env" "${out_dir}/manifest.env"
 cp "${repo_root}/config/registries.yaml" "${registry}/mapping.yaml"
-cp "${repo_root}/README.md" "${out_dir}/README.md"
-cp -R "${repo_root}/docs" "${out_dir}/docs"
 cp -R "${repo_root}/deploy/platform/charts/values" "${registry}/charts/values"
-cp "$(command -v crane)" "${tools_dir}/crane"
-# Collect infrastructure images, including MinIO.
+github_asset() { bash "${repo_root}/.github/scripts/fetch-github-asset.sh" "$@"; }
+github_asset google/go-containerregistry "${CRANE_VERSION}" go-containerregistry_Linux_x86_64.tar.gz "${tools_dir}/crane.tgz"
+tar -xzf "${tools_dir}/crane.tgz" -C "${tools_dir}" crane
+rm "${tools_dir}/crane.tgz"
+crane_bin="${tools_dir}/crane"
+# Thanos is always included. The remaining lab dependencies are opt-in.
+compose_mode=--thanos-compose-dir
+[[ ${include_lab} == false ]] || compose_mode=--compose-dir
 python3 "${repo_root}/.github/scripts/collect-images.py" \
-  --compose-dir "${repo_root}/deploy/infrastructure" > "${groups}/infrastructure.txt"
+  "${compose_mode}" "${repo_root}/deploy/infrastructure" > "${groups}/infrastructure.txt"
 # Check availability before downloading large release assets.
 while read -r image; do
-  crane manifest "${image}" >/dev/null || {
+  "${crane_bin}" manifest "${image}" >/dev/null || {
     echo "Infrastructure image unavailable: ${image}. Select an accessible, approved image source before building." >&2
     exit 1
   }
@@ -62,15 +66,17 @@ fetch_checked "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" \
 tar -xzf "${tools_dir}/helm.tgz" -C "${tools_dir}" linux-amd64/helm
 mv "${tools_dir}/linux-amd64/helm" "${tools_dir}/helm"
 rm -r "${tools_dir}/linux-amd64" "${tools_dir}/helm.tgz"
-fetch "https://github.com/kubernetes-sigs/cri-tools/releases/download/${CRICTL_VERSION}/crictl-${CRICTL_VERSION}-linux-amd64.tar.gz" "${tools_dir}/crictl.tgz"
+github_asset kubernetes-sigs/cri-tools "${CRICTL_VERSION}" "crictl-${CRICTL_VERSION}-linux-amd64.tar.gz" "${tools_dir}/crictl.tgz"
 tar -xzf "${tools_dir}/crictl.tgz" -C "${tools_dir}" crictl
 rm "${tools_dir}/crictl.tgz"
-fetch "https://github.com/containernetworking/plugins/releases/download/${CNI_PLUGINS_VERSION}/cni-plugins-linux-amd64-${CNI_PLUGINS_VERSION}.tgz" "${tools_dir}/cni-plugins.tgz"
-fetch "https://github.com/containerd/containerd/releases/download/v${CONTAINERD_VERSION}/containerd-${CONTAINERD_VERSION}-linux-amd64.tar.gz" "${tools_dir}/containerd.tar.gz"
-fetch "https://github.com/opencontainers/runc/releases/download/${RUNC_VERSION}/runc.amd64" "${tools_dir}/runc"
-chmod 0755 "${tools_dir}/"{kubeadm,kubelet,kubectl,crictl,runc,helm}
-fetch "https://github.com/goharbor/harbor/releases/download/${HARBOR_VERSION}/harbor-offline-installer-${HARBOR_VERSION}.tgz" \
-  "${out_dir}/deploy/infrastructure/harbor/harbor-offline-installer-${HARBOR_VERSION}.tgz"
+github_asset containernetworking/plugins "${CNI_PLUGINS_VERSION}" "cni-plugins-linux-amd64-${CNI_PLUGINS_VERSION}.tgz" "${tools_dir}/cni-plugins.tgz"
+github_asset containerd/containerd "v${CONTAINERD_VERSION}" "containerd-${CONTAINERD_VERSION}-linux-amd64.tar.gz" "${tools_dir}/containerd.tar.gz"
+github_asset opencontainers/runc "${RUNC_VERSION}" runc.amd64 "${tools_dir}/runc"
+chmod 0755 "${tools_dir}/"{kubeadm,kubelet,kubectl,crictl,runc,helm,crane}
+if [[ ${include_lab} == true ]]; then
+  github_asset goharbor/harbor "${HARBOR_VERSION}" "harbor-offline-installer-${HARBOR_VERSION}.tgz" \
+    "${out_dir}/deploy/infrastructure/harbor/harbor-offline-installer-${HARBOR_VERSION}.tgz"
+fi
 # Download .deb packages using an upstream Debian container; no image build.
 docker run --rm --platform linux/amd64 \
   -v "${repo_root}/config:/config:ro" \
@@ -83,6 +89,8 @@ pull_chart() {
 pull_chart cilium https://helm.cilium.io "${CILIUM_CHART_VERSION}"
 pull_chart metallb https://metallb.github.io/metallb "${METALLB_VERSION}"
 pull_chart argo-cd https://argoproj.github.io/argo-helm "${ARGO_CD_CHART_VERSION}"
+monitor_chart="kube-prometheus-stack-${PROMETHEUS_STACK_CHART_VERSION}"
+github_asset prometheus-community/helm-charts "${monitor_chart}" "${monitor_chart}.tgz" "${charts}/${monitor_chart}.tgz"
 fetch "https://raw.githubusercontent.com/rancher/local-path-provisioner/${LOCAL_PATH_PROVISIONER_VERSION}/deploy/local-path-storage.yaml" "${manifests}/local-path-provisioner.yaml"
 # The helper Pod image lives inside ConfigMap JSON and is missed by Pod scans.
 python3 - "${manifests}/local-path-provisioner.yaml" "${BUSYBOX_VERSION}" <<'PY'
@@ -107,24 +115,36 @@ grep -Fx "${expected_pause}" "${groups}/kubernetes.txt" >/dev/null || {
   echo "Update pause_image to match kubeadm ${KUBERNETES_VERSION}." >&2; exit 1;
 }
 for group in networking storage platform; do : > "${groups}/${group}.txt"; done
-for chart_and_group in "cilium ${CILIUM_CHART_VERSION} networking" "metallb ${METALLB_VERSION} networking" "argo-cd ${ARGO_CD_CHART_VERSION} platform"; do
-  read -r chart version group <<< "${chart_and_group}"
+for chart_and_group in \
+  "cilium ${CILIUM_CHART_VERSION} networking cilium kube-system" \
+  "metallb ${METALLB_VERSION} networking metallb metallb-system" \
+  "argo-cd ${ARGO_CD_CHART_VERSION} platform argocd argocd" \
+  "kube-prometheus-stack ${PROMETHEUS_STACK_CHART_VERSION} platform monitoring monitoring"; do
+  read -r chart version group release namespace <<< "${chart_and_group}"
   args=()
   [[ ! -f "${registry}/charts/values/${chart}.yaml" ]] || args+=(--values "${registry}/charts/values/${chart}.yaml")
-  "${tools_dir}/helm" template offline "${charts}/${chart}-${version}.tgz" \
-    --kube-version "${KUBERNETES_VERSION#v}" --include-crds "${args[@]}" |
+  "${tools_dir}/helm" template "${release}" "${charts}/${chart}-${version}.tgz" \
+    --namespace "${namespace}" --kube-version "${KUBERNETES_VERSION#v}" --include-crds "${args[@]}" |
     python3 "${repo_root}/.github/scripts/collect-images.py" >> "${groups}/${group}.txt"
 done
 python3 "${repo_root}/.github/scripts/collect-images.py" < "${manifests}/local-path-provisioner.yaml" > "${groups}/storage.txt"
 printf 'docker.io/library/busybox:%s\n' "${BUSYBOX_VERSION}" >> "${groups}/storage.txt"
-printf 'quay.io/prometheus/prometheus:%s\nquay.io/prometheus/node-exporter:%s\nregistry.k8s.io/kube-state-metrics/kube-state-metrics:%s\n' \
-  "${PROMETHEUS_VERSION}" "${NODE_EXPORTER_VERSION}" "${KUBE_STATE_METRICS_VERSION}" >> "${groups}/platform.txt"
 for group in kubernetes networking storage platform infrastructure; do sort -u -o "${groups}/${group}.txt" "${groups}/${group}.txt"; done
 cat "${groups}/"{kubernetes,networking,storage,platform}.txt | sort -u > "${registry}/images/images.txt"
+# Fail the build instead of discovering an unmapped cluster registry at import time.
+python3 - "${registry}" <<'PY'
+import pathlib, sys, yaml
+root = pathlib.Path(sys.argv[1])
+mapping = yaml.safe_load((root / 'mapping.yaml').read_text())['registries']
+missing = {image.split('/', 1)[0] for image in (root / 'images/images.txt').read_text().splitlines()} - mapping.keys()
+if missing:
+    sys.exit(f'Unmapped cluster image registries: {", ".join(sorted(missing))}')
+PY
 cat "${registry}/images/images.txt" "${groups}/infrastructure.txt" | sort -u | while read -r image; do
-  crane pull --platform linux/amd64 "${image}" "${images_dir}/$(echo "${image}" | tr '/:@' '_').tar"
+  "${crane_bin}" pull --platform linux/amd64 "${image}" "${images_dir}/$(echo "${image}" | tr '/:@' '_').tar"
 done
-printf '%s\n' '---' 'schema_version: 2' 'target: debian12-amd64' > "${out_dir}/manifest.yaml"
+printf '%s\n' '---' 'schema_version: 2' 'target: debian12-amd64' \
+  "source_commit: $(git -C "${repo_root}" rev-parse HEAD)" "include_lab: ${include_lab}" > "${out_dir}/manifest.yaml"
 checksums="$(mktemp)"
 (cd "${out_dir}"; find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > "${checksums}")
 mv "${checksums}" "${out_dir}/SHA256SUMS"

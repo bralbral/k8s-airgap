@@ -28,7 +28,8 @@ fi
 notes_file="$(mktemp)"
 trap 'rm -f "${notes_file}"' EXIT
 {
-  echo "Ready-to-transfer offline Kubernetes assets for Debian 12/amd64."
+  echo "Ready-to-transfer offline Kubernetes assets for Debian 12/amd64. Download all assets from this release."
+  echo "Source commit: \`${target_sha:-$(git -C "${repo_root}" rev-parse HEAD)}\`. Use the included automation."
   echo
   echo "## Included versions"
   echo
@@ -36,9 +37,13 @@ trap 'rm -f "${notes_file}"' EXIT
   echo "| --- | --- |"
   echo "| Kubernetes | ${KUBERNETES_VERSION} |"
   echo "| containerd | ${CONTAINERD_VERSION} |"
+  echo "| runc | ${RUNC_VERSION} |"
   echo "| Cilium | ${CILIUM_CHART_VERSION} |"
+  echo "| Prometheus Operator stack chart | ${PROMETHEUS_STACK_CHART_VERSION} |"
   echo "| Argo CD chart | ${ARGO_CD_CHART_VERSION} |"
-  echo "| Harbor | ${HARBOR_VERSION} |"
+  if grep -qx 'include_lab: true' "${release_dir}/bundle-manifest.yaml"; then
+    echo "| Harbor offline installer (lab) | ${HARBOR_VERSION} |"
+  fi
   echo "| Helm | ${HELM_VERSION} |"
   echo
   echo "## Assets"

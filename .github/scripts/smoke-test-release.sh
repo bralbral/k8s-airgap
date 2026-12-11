@@ -17,7 +17,7 @@ cp -R "${repo_root}/docs" "${stage}/docs"
 cp "${repo_root}/config/versions.env" "${stage}/manifest.env"
 cp "${repo_root}/config/registries.yaml" "${stage}/repositories/registry/mapping.yaml"
 mkdir -p "${stage}/deploy/platform/manifests"
-printf 'schema_version: 2\n' > "${stage}/manifest.yaml"
+printf 'schema_version: 2\ninclude_lab: true\n' > "${stage}/manifest.yaml"
 for file in \
   packages/debian12-amd64.tar.gz \
   deploy/platform/manifests/local-path-provisioner.yaml \
@@ -29,7 +29,7 @@ for tool in kubeadm kubelet kubectl crictl helm crane runc; do
   printf '#!/bin/sh\nexit 0\n' > "${stage}/tools/${tool}"
   chmod 0755 "${stage}/tools/${tool}"
 done
-for chart in cilium metallb argo-cd; do
+for chart in cilium metallb argo-cd kube-prometheus-stack; do
   printf 'placeholder\n' > "${stage}/repositories/registry/charts/archives/${chart}-test.tgz"
 done
 : > "${stage}/repositories/registry/images/images.txt"
@@ -49,6 +49,30 @@ IMAGE_ASSET_CHUNK_BYTES=12 "${repo_root}/.github/scripts/package-release.sh" "${
 [[ -s "${test_root}/release/images-kubernetes-002.tar.zst" ]]
 [[ -s "${test_root}/release/images-infrastructure-002.tar.zst" ]]
 bash "${test_root}/release/unpack-release.sh" "${test_root}/release" "${test_root}/data"
+if command -v ansible-playbook >/dev/null; then
+  # Exercise the actual controller preflight with different topologies and no SSH.
+  for count in 1 2 3 5; do
+    inventory="${test_root}/data/deploy/ansible/inventory/hosts.yml"
+    python3 - "${inventory}" "${count}" <<'PY'
+import pathlib, sys, yaml
+path = pathlib.Path(sys.argv[1])
+inventory = yaml.safe_load(path.with_name('private.example.yml').read_text())
+inventory['all']['children']['control_plane']['hosts'] = {
+    f'cp-{i:02d}': {'ansible_host': f'10.10.0.{10+i}'} for i in range(1, int(sys.argv[2]) + 1)
+}
+path.write_text(yaml.safe_dump(inventory))
+PY
+    if ANSIBLE_CONFIG="${test_root}/data/deploy/ansible/ansible.cfg" ansible-playbook \
+      -i "${inventory}" "${test_root}/data/deploy/ansible/playbooks/verify-data.yml" \
+      -e "data_dir=${test_root}/data" > "${test_root}/preflight.log" 2>&1; then
+      [[ ${count} != 2 ]] || { echo 'Even control-plane topology was accepted' >&2; exit 1; }
+    elif [[ ${count} != 2 ]] || ! grep -q 'Use one or an odd number' "${test_root}/preflight.log"; then
+      tail -60 "${test_root}/preflight.log" >&2
+      exit 1
+    fi
+  done
+  echo 'Inventory preflight for 1/3/5 control-plane nodes and rejection of 2: OK'
+fi
 # A corrupt transfer must be rejected.
 printf 'corrupt\n' >> "${test_root}/data/tools/kubeadm"
 if "${repo_root}/deploy/scripts/verify-bundle.sh" "${test_root}/data" >/dev/null 2>&1; then

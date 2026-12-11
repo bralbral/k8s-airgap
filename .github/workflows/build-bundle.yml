@@ -3,6 +3,11 @@ name: Build offline bundle
 
 "on":
   workflow_dispatch:
+    inputs:
+      include_lab:
+        description: Also bundle the lab Harbor installer and Compose images (Thanos is always included)
+        type: boolean
+        default: false
 
 run-name: "Build air-gap release #${{ github.run_number }}.${{ github.run_attempt }}"
 
@@ -36,13 +41,10 @@ jobs:
           sudo apt-get install -y \
             python3-yaml \
             zstd
-      - name: Install crane
-        run: |
-          source config/versions.env
-          curl --fail --location --retry 4 -o crane.tar.gz "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz"
-          tar -xzf crane.tar.gz crane
-          sudo install -m 0755 crane /usr/local/bin/crane
       - name: Build bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INCLUDE_LAB: ${{ inputs.include_lab }}
         run: .github/scripts/build-bundle.sh
       - name: Publish GitHub release
         env:

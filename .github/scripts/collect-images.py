@@ -5,6 +5,15 @@ from pathlib import Path
 import yaml
 
 
+class ManifestLoader(yaml.SafeLoader):
+    pass
+
+
+# PyYAML's legacy YAML 1.1 resolver treats bare '=' (used in CRD enum
+# lists) as a special value tag instead of the YAML 1.2 string it is.
+ManifestLoader.add_constructor('tag:yaml.org,2002:value', ManifestLoader.construct_scalar)
+
+
 def normalize(image):
     image = image.strip()
     first = image.split('/')[0]
@@ -26,6 +35,11 @@ def walk(node):
         for key, value in node.items():
             if key == 'image' and isinstance(value, str):
                 yield normalize(value)
+            elif key == 'args' and isinstance(value, list):
+                # The Operator injects this image into the agent it creates at runtime.
+                for arg in value:
+                    if isinstance(arg, str) and arg.startswith('--prometheus-config-reloader='):
+                        yield normalize(arg.split('=', 1)[1])
             else:
                 yield from walk(value)
     elif isinstance(node, list):
@@ -33,21 +47,23 @@ def walk(node):
             yield from walk(value)
 
 
-def compose_images(directory):
+def compose_images(directory, include_lab=True):
     """Images CI can fetch; pull_policy=never means a separately supplied archive."""
     for path in Path(directory).glob('*/compose.yaml'):
         for service in yaml.safe_load(path.read_text())['services'].values():
+            if not include_lab and (path.parent.name != 'monitoring' or service.get('profiles')):
+                continue
             if service.get('pull_policy') == 'never':
                 continue
             yield normalize(service['image'])
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 3 and sys.argv[1] == '--compose-dir':
-        images = compose_images(sys.argv[2])
+    if len(sys.argv) == 3 and sys.argv[1] in ('--compose-dir', '--thanos-compose-dir'):
+        images = compose_images(sys.argv[2], include_lab=sys.argv[1] == '--compose-dir')
     elif len(sys.argv) == 1:
-        images = (image for doc in yaml.safe_load_all(sys.stdin) for image in walk(doc))
+        images = (image for doc in yaml.load_all(sys.stdin, Loader=ManifestLoader) for image in walk(doc))
     else:
-        raise SystemExit('Usage: collect-images.py [--compose-dir DIRECTORY]')
+        raise SystemExit('Usage: collect-images.py [--compose-dir DIRECTORY | --thanos-compose-dir DIRECTORY]')
     for image in sorted(set(images)):
         print(image)

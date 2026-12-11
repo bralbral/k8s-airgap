@@ -4,8 +4,10 @@
     that:
       - ansible_distribution == 'Debian'
       - ansible_distribution_major_version == '12'
-      - apt_repo_url is match('^http://[^/\s]+(?::[0-9]+)?$')
-    fail_msg: Set apt_repo_url to the local HTTP endpoint without a trailing slash.
+      - apt_main_repo_url is match('^https?://[^/\\s]+/\\S+$')
+      - apt_security_repo_url is match('^https?://[^/\\s]+/\\S+$')
+      - apt_archive_keyring is match('^/\\S+$')
+    fail_msg: Set full private Debian main/security URLs and the path to your APT signing keyring.
 
 - name: Create APT source and backup directories
   ansible.builtin.file:
@@ -46,7 +48,7 @@
     removes: /etc/apt/sources.list
   when: legacy_apt_source.stat.exists
 
-- name: Configure Debian 12 sources through the local proxy
+- name: Configure Debian 12 sources through the private mirror
   ansible.builtin.template:
     src: ../templates/debian-local.sources.j2
     dest: /etc/apt/sources.list.d/debian-local.sources
@@ -66,7 +68,7 @@
         preserve_sources_list: true
   when: cloud_config_directory.stat.isdir | default(false)
 
-- name: Refresh Debian indexes through the local proxy
+- name: Refresh Debian indexes through the private mirror
   ansible.builtin.command:
     argv: [apt-get, -o, 'APT::Update::Error-Mode=any', update]
   changed_when: false

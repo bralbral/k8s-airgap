@@ -1,0 +1,14 @@
+---
+# Run after install-cluster.yml. Skip storage when using an existing CSI class;
+# skip metallb unless this site explicitly supplies an L2 address pool.
+- ansible.builtin.import_playbook: configure-cilium.yml
+  tags: [cilium]
+- ansible.builtin.import_playbook: install-storage.yml
+  tags: [storage]
+- ansible.builtin.import_playbook: install-loadbalancer.yml
+  tags: [metallb]
+  when: metallb_ip_address_pool is defined
+- ansible.builtin.import_playbook: install-monitoring.yml
+  tags: [monitoring]
+- ansible.builtin.import_playbook: install-argocd.yml
+  tags: [argocd]

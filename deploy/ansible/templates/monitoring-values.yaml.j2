@@ -1,0 +1,15 @@
+---
+prometheus:
+  prometheusSpec:
+    externalLabels:
+      cluster: {{ cluster_name | to_json }}
+    remoteWrite:
+{{ monitoring_remote_write | to_nice_yaml(indent=2) | indent(6, true) }}
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: {{ monitoring_storage_class | to_json }}
+          accessModes: [ReadWriteOnce]
+          resources:
+            requests:
+              storage: {{ monitoring_wal_size | to_json }}

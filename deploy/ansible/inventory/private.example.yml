@@ -1,0 +1,52 @@
+---
+all:
+  vars:
+    ansible_user: deploy
+    ansible_become: true
+    ansible_python_interpreter: /usr/bin/python3
+
+    # Stable TCP load balancer forwarding :6443 to every control-plane node.
+    control_plane_endpoint: api.cluster.example.internal:6443
+    cluster_name: private-k8s
+    pod_subnet: 10.244.0.0/16
+    service_subnet: 10.96.0.0/12
+    cilium_operator_replicas: 2
+
+    harbor_registry: harbor.example.internal
+    harbor_chart_project: charts
+    # The CA must already be trusted on the controller as well.
+    # internal_ca_file: /srv/pki/internal-ca.pem
+    ntp_server: ntp.example.internal
+
+    # Leave preconfigured private APT sources untouched by default. Bundle mode
+    # installs the transported .debs without consulting ANY repositories.
+    apt_manage_sources: false
+    node_package_source: bundle
+    # For mirror mode, fill in both full URLs and provision your signing keyring:
+    # apt_main_repo_url: https://apt.example.internal/debian
+    # apt_security_repo_url: https://apt.example.internal/debian-security
+    # apt_archive_keyring: /usr/share/keyrings/debian-archive-keyring.gpg
+
+    thanos_remote_write_url: https://receive.metrics.example.internal/api/v1/receive
+    monitoring_storage_class: local-path
+    monitoring_wal_size: 2Gi
+
+    # Only needed for the optional MetalLB play. Use free addresses on node L2.
+    # metallb_ip_address_pool: 10.10.0.240-10.10.0.250
+    # argocd_publish_loadbalancer: true
+    # argocd_ip: 10.10.0.240
+  children:
+    control_plane:
+      hosts:
+        cp-01:
+          ansible_host: 10.10.0.11
+        cp-02:
+          ansible_host: 10.10.0.12
+        cp-03:
+          ansible_host: 10.10.0.13
+    workers:
+      hosts:
+        worker-01:
+          ansible_host: 10.10.0.21
+        worker-02:
+          ansible_host: 10.10.0.22

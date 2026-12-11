@@ -6,7 +6,7 @@
     - name: Configure the requested number of Cilium operator replicas
       ansible.builtin.command: >-
         {{ bundle_root }}/tools/helm upgrade --install cilium
-        oci://{{ harbor_registry }}/charts/cilium
+        oci://{{ harbor_registry }}/{{ harbor_chart_project }}/cilium
         --version {{ cilium_chart_version }}
         {{ '--plain-http' if harbor_plain_http else '' }}
         {{ '--insecure-skip-tls-verify' if harbor_skip_tls_verify else '' }}
@@ -16,8 +16,10 @@
         --set operator.replicas={{ cilium_operator_replicas }}
       changed_when: true
 
-    - name: Wait until all five nodes are Ready
-      ansible.builtin.command: >-
-        kubectl --kubeconfig=/etc/kubernetes/admin.conf wait nodes --all
-        --for=condition=Ready --timeout=10m
+    - name: Wait until all inventory nodes are Ready
+      ansible.builtin.command:
+        argv: >-
+          {{ ['kubectl', '--kubeconfig=/etc/kubernetes/admin.conf', 'wait',
+              '--for=condition=Ready', '--timeout=10m'] +
+             ((groups['control_plane'] + groups['workers']) | map('regex_replace', '^', 'node/') | list) }}
       changed_when: false

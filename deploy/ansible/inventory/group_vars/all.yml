@@ -2,7 +2,8 @@
 # Source files live on the Ansible controller, not on the VMs.
 data_dir: "{{ playbook_dir }}/../../../data"
 bundle_root: /opt/k8s-airgap
-kube_version: v1.36.2
+kube_version: v1.36.8
+cluster_name: airgap
 pod_subnet: 10.244.0.0/16
 service_subnet: 10.96.0.0/12
 containerd_config: /etc/containerd/config.toml
@@ -17,13 +18,27 @@ cilium_operator_replicas: 1
 metallb_version: 0.16.1
 argocd_chart_version: 10.9.6
 local_path: /var/lib/k8s-storage
-prometheus_image: quay.io/prometheus/prometheus:v3.7.1
-node_exporter_image: quay.io/prometheus/node-exporter:v1.9.1
-kube_state_metrics_image: registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.17.0
+prometheus_stack_chart_version: 96.0.0
+monitoring_storage_class: local-path
+monitoring_wal_size: 2Gi
+thanos_remote_write_url: ''
+# Override with a complete list for TLS/auth references if your gateway requires them.
+monitoring_remote_write:
+  - url: "{{ thanos_remote_write_url }}"
 
-# Debian package requests go to the infrastructure host.
-apt_repo_url: "http://{{ harbor_registry.split(':')[0] }}:8081"
-apt_proxy_enabled: true
+harbor_chart_project: charts
+harbor_plain_http: false
+harbor_skip_tls_verify: false
+# Optional PEM CA path on the controller. Install before HTTPS APT and Harbor access.
+internal_ca_file: ''
+argocd_publish_loadbalancer: false
+argocd_server_insecure: false
 
-# The NTP container serves the infrastructure host clock.
-ntp_server: "{{ harbor_registry.split(':')[0] }}"
+# 'bundle' installs only bundled .deb files; 'apt' uses configured node sources.
+node_package_source: bundle
+apt_manage_sources: false
+apt_repo_url: ''
+apt_main_repo_url: "{{ apt_repo_url }}/debian"
+apt_security_repo_url: "{{ apt_repo_url }}/debian-security"
+apt_archive_keyring: /usr/share/keyrings/debian-archive-keyring.gpg
+ntp_server: ''

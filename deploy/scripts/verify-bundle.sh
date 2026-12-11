@@ -17,9 +17,14 @@ for pattern in \
   'repositories/registry/charts/archives/cilium-*.tgz' \
   'repositories/registry/charts/archives/metallb-*.tgz' \
   'repositories/registry/charts/archives/argo-cd-*.tgz' \
-  'deploy/infrastructure/harbor/harbor-offline-installer-*.tgz'; do
+  'repositories/registry/charts/archives/kube-prometheus-stack-*.tgz'; do
   compgen -G "${pattern}" >/dev/null || { echo "Missing artifact: ${pattern}" >&2; exit 1; }
 done
+if grep -qx 'include_lab: true' manifest.yaml; then
+  compgen -G 'deploy/infrastructure/harbor/harbor-offline-installer-*.tgz' >/dev/null || {
+    echo 'Missing the lab Harbor offline installer' >&2; exit 1;
+  }
+fi
 while read -r image; do
   archive="repositories/registry/images/archives/$(echo "${image}" | tr '/:@' '_').tar"
   [[ -s "${archive}" ]] || { echo "Missing image: ${image}" >&2; exit 1; }

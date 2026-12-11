@@ -26,14 +26,8 @@ mapping_file="${bundle_dir}/repositories/registry/mapping.yaml"
   exit 1
 }
 
-if command -v crane >/dev/null; then
-  crane_bin="$(command -v crane)"
-elif [[ -x "${bundle_dir}/tools/crane" ]]; then
-  crane_bin="${bundle_dir}/tools/crane"
-else
-  echo "crane is required" >&2
-  exit 1
-fi
+crane_bin="${bundle_dir}/tools/crane"
+[[ -x "${crane_bin}" ]] || { echo "Missing bundled crane: ${crane_bin}" >&2; exit 1; }
 
 declare -A projects=()
 while read -r source_registry project; do

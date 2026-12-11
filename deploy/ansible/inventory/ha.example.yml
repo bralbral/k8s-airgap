@@ -6,12 +6,15 @@ all:
     # HAProxy runs on the external infrastructure host.
     control_plane_endpoint: 192.168.1.57:6443
     ntp_server: 192.168.1.57
+    apt_manage_sources: true
     apt_repo_url: http://192.168.1.57:8081
     harbor_registry: 192.168.1.57:8080
     harbor_plain_http: true
     harbor_skip_tls_verify: false
     metallb_ip_address_pool: 10.10.0.240-10.10.0.250
     argocd_ip: 10.10.0.240
+    argocd_publish_loadbalancer: true
+    argocd_server_insecure: true
     thanos_remote_write_url: http://192.168.1.57:10908/api/v1/receive
   children:
     control_plane:

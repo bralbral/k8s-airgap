@@ -1,634 +1,236 @@
-# Развёртывание Kubernetes в изолированной среде
+# Air-gapped Kubernetes on Debian 12
 
-Проект автоматизирует развёртывание Kubernetes на Debian 12 amd64 с помощью
-kubeadm и Ansible. Стенд включает три узла control-plane, два worker и внешнюю
-инфраструктуру на Docker Compose. GitHub Actions формирует переносимый комплект
-бинарных файлов, Debian-пакетов, контейнерных образов и Helm charts. Установка
-Kubernetes выполняется из этого комплекта; образы предоставляются локальным Harbor.
-
-Тестовая среда эмулирует закрытый контур. APT-прокси передаёт запросы стандартных
-Debian-пакетов в официальный репозиторий и требует доступа к Интернету со стороны
-инфраструктурного хоста. Это не автономное зеркало Debian. При полностью
-изолированном развёртывании используется внутренний APT-репозиторий либо
-`apt_proxy_enabled=false`; зависимости Kubernetes устанавливаются из bundle.
-
-## 1. Архитектура и адресация
-
-Инфраструктура, Ansible controller и гипервизор размещены на Ubuntu-хосте
-`192.168.1.57`. Виртуальные машины работают в NAT-сети libvirt `10.10.0.0/24`,
-bridge `virbr-k8s`, шлюз `10.10.0.1`. Адреса VM задаются статически через cloud-init.
-DHCP в этой сети отключён.
-
-```mermaid
-flowchart TB
-  CI[GitHub Actions] -->|Перенос release| Bundle[Bundle на Ansible controller]
-  Bundle -->|Бинарники, deb-пакеты, charts| Nodes
-  Bundle -->|Импорт образов| Harbor
-  subgraph Host[Инфраструктурный хост — 192.168.1.57]
-    Harbor[Harbor :8080]
-    APT[APT-прокси :8081]
-    NTP[NTP UDP :123]
-    LB[HAProxy :6443]
-    Grafana[Grafana :3000]
-    PG[PostgreSQL]
-    Query[Thanos Query :10902]
-    Receive[Thanos Receive :10908]
-    Store[Thanos Store]
-    Compact[Thanos Compact]
-    MinIO[MinIO :9000 / :9001]
-  end
-  subgraph Cluster[Kubernetes — 10.10.0.0/24]
-    Nodes[3 control-plane + 2 worker]
-    API[kube-apiserver на трёх control-plane]
-    CNI[Cilium]
-    Storage[Local-path: диски workers]
-    MetalLB[MetalLB L2]
-    Agent[Prometheus Agent + exporters]
-    Argo[Argo CD — 10.10.0.240:80]
-    Nodes --- CNI
-    Nodes --- Storage
-    Nodes --- Agent
-    Nodes --- API
-    MetalLB --> Argo
-  end
-  APT --> Debian[Официальный Debian CDN]
-  Nodes --> APT
-  Nodes --> NTP
-  Nodes --> Harbor
-  Nodes --> LB
-  LB --> API
-  Agent -->|remote_write| Receive
-  Receive -->|Блоки метрик| MinIO
-  Store --> MinIO
-  Compact --> MinIO
-  Query --> Receive
-  Query --> Store
-  Grafana --> Query
-  Grafana --> PG
-```
-
-### Виртуальные машины
-
-Параметры приведены по `deploy/infrastructure/vms/config.json`.
-
-| Узел | IP | vCPU | RAM, ГиБ | Системный диск, ГиБ |
-| --- | --- | --- | --- | --- |
-| cp-01 | 10.10.0.11 | 2 | 2 | 15 |
-| cp-02 | 10.10.0.12 | 2 | 2 | 15 |
-| cp-03 | 10.10.0.13 | 2 | 2 | 15 |
-| worker-01 | 10.10.0.21 | 3 | 3 | 20 |
-| worker-02 | 10.10.0.22 | 3 | 3 | 20 |
-
-Дополнительные диски не используются. Local-path создаёт локальные тома в
-`/var/lib/k8s-storage` на системных дисках workers. Это provisioner, а не CSI-драйвер;
-данные тома привязаны к узлу и не реплицируются.
-
-### Внешние сервисы
-
-| Компонент | Адрес | Назначение |
-| --- | --- | --- |
-| MinIO S3 API | http://192.168.1.57:9000 | Хранение блоков Thanos в bucket `thanos` |
-| MinIO Console | http://192.168.1.57:9001 | Управление объектным хранилищем |
-| Harbor | http://192.168.1.57:8080 | Интерфейс и registry контейнерных образов |
-| APT-прокси | http://192.168.1.57:8081 | `/debian/` и `/debian-security/` |
-| NTP | `192.168.1.57:123/udp` | Единый источник времени для VM |
-| Kubernetes API | https://192.168.1.57:6443 | HAProxy перед тремя kube-apiserver |
-| Grafana | http://192.168.1.57:3000 | Визуализация метрик |
-| Thanos Query | http://192.168.1.57:10902 | Prometheus API и интерфейс запросов |
-| Thanos Receive | http://192.168.1.57:10908/api/v1/receive | Приём remote_write |
-| PostgreSQL, Thanos Store/Compact | Внутренняя сеть Compose | Служебные компоненты мониторинга |
-
-Grafana хранит настройки, пользователей и дашборды в PostgreSQL. Метрики поступают
-в Thanos Receive, затем блоками выгружаются в MinIO. Query объединяет текущие
-данные Receive и историю через Store. Compact объединяет блоки и применяет
-политики хранения: raw — 30 дней, 5 минут — 90 дней, 1 час — 365 дней.
-
-HAProxy запускается до Kubernetes и предоставляет единый адрес API. MetalLB
-обслуживает сервисы внутри Kubernetes и не заменяет HAProxy. Единственный
-инфраструктурный хост остаётся общей точкой отказа стенда.
-
-### Компоненты Kubernetes
-
-| Компонент | Размещение | Назначение |
-| --- | --- | --- |
-| kube-apiserver, scheduler, controller-manager, etcd | Три control-plane | Управление кластером; stacked etcd |
-| containerd, kubelet | Все узлы | Запуск контейнеров |
-| Cilium, kube-proxy, CoreDNS | `kube-system` | Сеть pod’ов, сервисы и DNS |
-| Local-path provisioner | `local-path-storage` | Default StorageClass `local-path` |
-| MetalLB | `metallb-system` | L2-пул `10.10.0.240–10.10.0.250` |
-| Prometheus Agent | `monitoring`, worker | Сбор метрик и отправка в Thanos; WAL PVC 2 ГиБ |
-| node-exporter | Все узлы, `monitoring` | Метрики ОС |
-| kube-state-metrics | `monitoring`, worker | Состояния объектов Kubernetes |
-| Argo CD | `argocd`, workers | Последующее развёртывание приложений из Git |
-
-Argo CD доступен по **http://10.10.0.240** через MetalLB, без NodePort.
-Подсеть VM и этот адрес доступны непосредственно с Ubuntu-хоста. Для других
-устройств требуется маршрутизация в `10.10.0.0/24`; адреса не принадлежат домашней
-сети `192.168.1.0/24`. Пул MetalLB не должен пересекаться с адресами VM или DHCP.
-
-## 2. Структура проекта
+Build a release on GitHub, import it into a private network, and deploy a kubeadm cluster with Ansible. The standard deployment uses your existing APT repository, Python package index, Harbor and Grafana. You can use pre-provisioned hosts; the libvirt and Docker Compose files are optional lab tooling.
 
 ```text
-config/                              версии, Debian-пакеты, mapping registry
-.github/workflows/                   сборка release и проверка проекта
-.github/scripts/                     загрузка, упаковка и проверка артефактов
-deploy/infrastructure/               Compose и настройки внешних сервисов
-  vms/config.json                    параметры VM и сети
-  vms/vm/                            исходный Debian cloud image
-  harbor/start.sh                    запуск официального установщика Harbor
-deploy/ansible/                      плейбуки, inventory, tasks и templates
-  files/create-vms.py                 реализация создания VM для Ansible
-deploy/platform/charts/values/       параметры Cilium и Argo CD
-deploy/scripts/                      распаковка bundle и импорт образов
-release/                             скачанные assets GitHub Release
-data/                                распакованный bundle
+GitHub Actions → versioned GitHub Release → transfer across the air gap
+                                         → private Harbor: images, Helm charts, optional release archive
+                                         → Ansible controller: verified tools and playbooks
+Private Python index → controller venv   → Ansible over SSH → Debian 12 nodes
+Private APT          → Debian nodes (or install bundled .debs with no APT downloads)
+Kubernetes → Prometheus Agent → Thanos Receive → S3
+External Grafana → Thanos Query → Receive + Store Gateway (S3 history)
+Argo CD → internal Git → application delivery
 ```
 
-`release/`, `data/`, `.venv/`, локальные `.env`, inventory `hosts.yml` и qcow2
-исключены из Git. Постоянные данные инфраструктуры и VM размещаются в абсолютном
-каталоге `/stage`, независимо от расположения checkout.
+## Bundled versions
 
-## 3. Подготовка хоста и артефактов
+These are the versions pinned in this checkout for the next build, not necessarily the latest upstream releases. The primary source is [`config/versions.env`](config/versions.env); the Thanos image is pinned in its [Compose configuration](deploy/infrastructure/monitoring/compose.yaml).
 
-Все команды инструкции выполняются **из корня репозитория**. Ansible вызывается
-с явным inventory, поэтому смена рабочего каталога не требуется.
+| Component | Bundled version | What ships |
+| --- | --- | --- |
+| Kubernetes | `v1.36.8` | `kubeadm`, `kubelet`, `kubectl` and the images selected by `kubeadm` |
+| containerd | `2.3.8` | Runtime, shim and `ctr` |
+| runc | `v1.5.3` | OCI runtime binary |
+| crictl | `v1.36.0` | CRI diagnostic CLI |
+| CNI plugins | `v1.9.1` | Standard CNI binaries, separate from Cilium |
+| Helm | `v4.3.3` | Chart build, import and deployment CLI |
+| crane | `v0.22.1` | Container image import/export CLI |
+| Cilium | `1.20.2` | Helm chart and its selected images |
+| MetalLB | `0.16.1` | Helm chart and its selected images; installation is optional |
+| Local Path Provisioner | `v0.0.36` | Manifest and images; helper uses BusyBox `1.37.0` |
+| kube-prometheus-stack | `96.0.0` | Helm chart and images for Prometheus Operator, Agent and exporters |
+| Thanos | `v0.39.2` | Image for external Receive, Query, Store Gateway and Compactor |
+| Argo CD | `10.9.6` | Helm chart and its selected images; this is the chart version |
+| Harbor | `v2.15.4` | Offline installer, only when `include_lab` is enabled |
 
-### 3.1. Требования к хосту
+## 1. Build and download a GitHub Release
 
-На Ubuntu-хосте необходимы Docker Engine с Compose v2, Python 3 с модулем venv,
-`zstd`, OpenSSH client, KVM/libvirt, `virt-install`, `qemu-img` и `cloud-localds`.
-Пользователь установки должен иметь доступ к Docker, `qemu:///system`, каталогу
-`/stage/vms` и sudo для установщика Harbor. Для инфраструктуры требуется запас
-RAM и диска сверх ресурсов VM; разреженные qcow2 растут по мере заполнения.
+Run **Build offline bundle** (`.github/workflows/build-bundle.yml`) manually on the desired committed ref. The workflow validates the checkout, downloads pinned upstream artifacts for **Debian 12 / linux/amd64**, and resolves Pod images from the pinned charts, including the config reloader injected by Prometheus Operator. It then verifies and splits the bundle into release assets, uploads them to a draft, and publishes the release only after upload succeeds. No images are built by this workflow. Leave `include_lab` off when you already have private infrastructure; Thanos is still bundled. Turn it on to also include the lab Harbor installer and additional Compose images.
 
-Подготовка окружения Ansible на машине с доступом к пакетам:
+| Assets | Content |
+| --- | --- |
+| `bootstrap.tar.zst` | Readme, inventory metadata, import scripts, image mapping and bundle checksums |
+| `automation.tar.zst` | Ansible, Helm values, bundled manifests and GitOps example |
+| `tools-linux-amd64.tar.zst` | kubeadm, kubelet, kubectl, containerd, runc, CNI plugins, crictl, Helm, crane |
+| `packages-debian12-amd64.tar.zst` | Debian prerequisites and dependencies in a `.deb` archive |
+| `charts-platform.tar.zst` | Cilium, MetalLB, kube-prometheus-stack and Argo CD |
+| `images-<group>-NNN.tar.zst` | Kubernetes, networking, storage, platform and optional lab infrastructure images |
+| `infrastructure.tar.zst` | Compose configurations; offline Harbor installer only when `include_lab` is enabled |
+| `SHA256SUMS`, `bundle-manifest.yaml`, `unpack-release.sh` | Release transfer checksums, source commit and unpacker |
+
+On the internet-connected side, download **all** assets from one tag, including the manifest and unpacker:
+
+```bash
+tag='<exact release tag, e.g. airgap-v1.36.8-build.12.1>'
+gh release download "$tag" --repo bralbral/k8s-airgap --dir release
+(cd release && sha256sum --check SHA256SUMS)
+```
+
+Transfer the assets together through your approved channel. Check sums against a trusted copy of the published manifest; checksums alone do not authenticate whoever supplied the manifest. Kubernetes and Helm binaries are checked against upstream SHA256 files at build time. The other GitHub-hosted binary release assets and the monitoring chart are checked against their GitHub Release asset digests. See `config/versions.env` for pins.
+
+## 2. Import into the private network
+
+On a Linux amd64 import machine or on the Ansible controller, with `bash`, `tar`, `zstd` and `sha256sum` installed:
+
+```bash
+(cd release && sha256sum --check SHA256SUMS)
+bash release/unpack-release.sh release data
+DATA_DIR="$(realpath data)"
+bash "$DATA_DIR/deploy/scripts/verify-bundle.sh" "$DATA_DIR"
+```
+
+Use a fresh output directory for each release. Use the playbooks included in that same bundle, not a separately updated branch. The manifest records the source commit, and Ansible compares the release's pins before it connects to nodes.
+
+### Harbor: cluster images and charts
+
+Create Harbor projects `docker`, `ghcr`, `quay`, `k8s` and `charts`. The first four project names match the mappings in `config/registries.yaml` and Ansible `containerd_registry_mirrors`; keep both mappings in sync if you customize them. Project contents should be reachable only from the intended network. The default bootstrap assumes anonymous **pull** access from the nodes to the mirrored image and chart projects; the importer needs **push** access. Merely putting credentials into an application's `imagePullSecrets` does not authenticate kubeadm static Pods. If your Harbor policy forbids anonymous pulls, arrange node-level bootstrap authentication before using this flow; it is not configured by these playbooks.
+
+Authenticate with your approved registry tooling; for example:
+
+```bash
+HARBOR=harbor.example.internal
+export HARBOR_IMPORT_USER='<import identity>'
+# Supply the token through the approved secret mechanism, not as a command argument.
+printf '%s' "$HARBOR_IMPORT_TOKEN" | "$DATA_DIR/tools/crane" auth login "$HARBOR" \
+  --username "$HARBOR_IMPORT_USER" --password-stdin
+printf '%s' "$HARBOR_IMPORT_TOKEN" | "$DATA_DIR/tools/helm" registry login "$HARBOR" \
+  --username "$HARBOR_IMPORT_USER" --password-stdin
+bash "$DATA_DIR/deploy/scripts/import-images.sh" --registry "$HARBOR" "$DATA_DIR"
+bash "$DATA_DIR/deploy/scripts/import-charts.sh" --registry "$HARBOR" --project charts "$DATA_DIR"
+```
+
+Use a trusted internal HTTPS certificate. The scripts' HTTP/insecure flags are for the lab only. Workloads keep their upstream image names; containerd resolves the mapped registries through Harbor. Enforce the actual air gap at the network boundary, including for registries not in the mapping. The `infrastructure` image group is for external Compose services; the cluster import script intentionally does not push it.
+
+### Harbor: optional storage for the entire release, including binaries
+
+To stage and retrieve **all** assets through Harbor, store the original, verified release files as a generic OCI artifact in a separate project (for example `bundles`). Use ORAS from your approved internal tooling on both sides of this hop. This is separate from importing runnable images and charts so Kubernetes never has to extract binaries from an OCI artifact.
+
+```bash
+# On the import machine, after verifying release/SHA256SUMS:
+# Authenticate ORAS to Harbor first using your approved secret mechanism.
+ref="$HARBOR/bundles/k8s-airgap:$tag"
+(
+  cd release
+  oras push --artifact-type application/vnd.k8s-airgap.release.v1 "$ref" \
+    SHA256SUMS bundle-manifest.yaml unpack-release.sh ./*.tar.zst
+)
+```
+
+Record the manifest digest printed by ORAS. To hydrate an Ansible controller that did not receive the files directly:
+
+```bash
+oras pull "$HARBOR/bundles/k8s-airgap@sha256:<recorded-digest>" --output release
+(cd release && sha256sum --check SHA256SUMS)
+bash release/unpack-release.sh release data
+```
+
+Do not mix assets from different releases. Check the registry quota before uploading both the archive and the unpacked images. ORAS is not needed when the controller receives the files directly.
+
+### Private APT and Python index
+
+- **Controller:** install Python 3, its venv module, OpenSSH and `zstd` from your private APT mirror or base image. Point pip at your approved internal index (no public `extra-index-url`). Ensure the index already has `ansible-core` and its transitive wheels for the controller's Python. If the controller cannot reach even the private index, stage a wheelhouse and install with `pip --no-index --find-links ...`.
+- **Nodes:** start from clean Debian 12 amd64 hosts with a reachable SSH account, Python 3 and sudo. For a private HTTPS mirror/Harbor with a non-public CA, preinstall `ca-certificates` and trust the CA on the controller; the playbook can install the CA on nodes via `internal_ca_file`.
+- **Default `node_package_source: bundle`:** Ansible copies and installs the transported `.deb` files without consulting any APT repository for that transaction. It copies Kubernetes binaries, containerd, runc and CNI separately over SSH; these are **not** Debian packages. You do not need to publish those binaries to APT.
+- **`node_package_source: apt`:** Ansible installs the prerequisite names from `config/packages.txt` using the nodes' configured APT sources. Your private repository must supply those packages and their signed dependency set. If you want to ingest the bundled packages into it, unpack `data/packages/debian12-amd64.tar.gz` and import the `.deb` files through your repository's normal signed publishing pipeline. Do not enable a public source to fill a dependency gap. The bundle still supplies the Kubernetes/runtime binaries.
+
+Install Ansible on the controller:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install 'ansible-core>=2.18,<2.20'
+.venv/bin/pip install --index-url https://pypi.example.internal/simple 'ansible-core>=2.18,<2.20'
 source .venv/bin/activate
-sudo mkdir -p /stage
-sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 0750 /stage/vms
 ```
 
-Для полностью изолированного controller зависимости подготавливаются заранее.
-SSH-ключ пользователя, указанный в конфигурации VM, должен существовать.
-Создание ключа при его отсутствии:
+Use local pip configuration and a trusted CA for authentication and TLS. The GitHub workflow does not contact or provision your private APT or Python servers.
+
+## 3. Configure Ansible and HA
+
+From the working directory that contains `data/`:
 
 ```bash
-ssh-keygen -t ed25519
+DATA_DIR="$(realpath data)"
+ANSIBLE_DIR="$DATA_DIR/deploy/ansible"
+export ANSIBLE_CONFIG="$ANSIBLE_DIR/ansible.cfg"
+INVENTORY="$ANSIBLE_DIR/inventory/hosts.yml"
+cp -n "$ANSIBLE_DIR/inventory/private.example.yml" "$INVENTORY"
+# Edit hosts.yml before doing anything else.
 ```
 
-### 3.2. Образ Debian для VM
+Keep the inventory next to `inventory/group_vars/`, or copy that directory alongside a separately managed inventory. Put site overrides in your inventory; keep the shipped version pins and chart values paired with the release. These settings matter most:
 
-Исходный образ:
-[Debian 12 genericcloud amd64 qcow2](https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2).
-Контрольные суммы: [SHA512SUMS](https://cloud.debian.org/images/cloud/bookworm/latest/SHA512SUMS).
-После проверки образ размещается по пути:
-
-```text
-deploy/infrastructure/vms/vm/debian-12-genericcloud-amd64.qcow2
-```
-
-Cloud image позволяет задать сеть, пользователя и SSH-ключ через cloud-init.
-Плейбук создания VM использует локальный файл и не скачивает образ.
-
-### 3.3. GitHub Release и bundle
-
-Workflow **Build offline bundle** запускается через `workflow_dispatch`.
-Версии определяются в `config/versions.env`, список Debian-пакетов — в
-`config/packages.txt`. Job загружает готовые upstream-артефакты и публикует release;
-собственные контейнерные образы не собираются.
-
-Bundle содержит kubeadm, kubelet, kubectl, containerd, runc, crictl, CNI plugins,
-Helm, crane, Debian-пакеты с зависимостями, образы Kubernetes и дополнений,
-Helm charts, манифесты, Compose-образы, установщик Harbor и контрольные суммы.
-Список образов charts извлекается из результата `helm template`.
-
-Все assets одного release размещаются в `./release`, включая `SHA256SUMS`,
-`bundle-manifest.yaml`, `unpack-release.sh` и все части `.tar.zst`.
-Checkout должен соответствовать commit release.
-
-```bash
-bash release/unpack-release.sh ./release ./data
-bash deploy/scripts/verify-bundle.sh ./data
-```
-
-Распаковка проверяет контрольные суммы и обязательные файлы. При другом
-расположении bundle плейбукам передаётся `-e data_dir=/absolute/path`.
-Добавление Debian-пакетов выполняется изменением `config/packages.txt` и новой
-сборкой release.
-
-## 4. Запуск внешней инфраструктуры
-
-Каждый компонент запускается отдельным Compose. Значения стенда заданы в файлах
-конфигурации; адрес инфраструктурного хоста — `192.168.1.57`.
-
-| Сервис | Пользователь | Начальный пароль |
-| --- | --- | --- |
-| MinIO | `minioadmin` | `Airgap2026!` |
-| Grafana | `admin` | `Airgap2026!` |
-| PostgreSQL Grafana | `grafana` | `Airgap2026!` |
-| Harbor | `admin` | `Airgap2026!` |
-| Debian VM, консоль | `deploy` | `Airgap2026!` |
-| Argo CD | `admin` | Генерируется установкой; получение приведено в разделе 7.6 |
-
-Это учётные данные учебного стенда. SSH к VM по умолчанию работает по ключу.
-Пароли существующих баз и учётных записей не меняются простой заменой `.env`.
-
-### 4.1. Загрузка инфраструктурных образов
-
-Для хоста без доступа к registry образы загружаются из распакованного bundle:
-
-```bash
-while read -r image; do
-  archive="$(printf '%s' "$image" | tr '/:@' '_').tar"
-  docker load -i "data/repositories/registry/images/archives/$archive"
-done < data/repositories/registry/images/groups/infrastructure.txt
-```
-
-При доступном registry Compose может загрузить образы самостоятельно.
-Образы Harbor устанавливаются из его отдельного offline installer.
-
-### 4.2. MinIO
-
-```bash
-docker compose -f deploy/infrastructure/minio/compose.yaml up -d
-```
-
-Одноразовый init-контейнер создаёт bucket `thanos`; его завершение с кодом `0`
-является штатным. Данные хранятся в `/stage/minio`.
-Используется образ MinIO из зеркала `cr.yandex/mirror/minio/minio`.
-
-### 4.3. Внешний мониторинг
-
-```bash
-docker compose -f deploy/infrastructure/monitoring/compose.yaml up -d
-```
-
-MinIO должен быть доступен до запуска мониторинга. Compose запускает PostgreSQL,
-Grafana и Thanos Receive, Store, Query, Compact. Данные размещаются в
-`/stage/grafana` и `/stage/thanos`. Datasource **Thanos** и дашборд
-**Airgap Kubernetes** загружаются автоматически. Метрики кластера появятся после
-установки Prometheus Agent.
-
-Для изменения настроек MinIO или мониторинга предусмотрены `.env.example`
-в соответствующих каталогах. Копия `.env` размещается рядом с конкретным
-Compose-файлом; общий `.env` в родительском `infrastructure` не используется.
-При смене IP хоста изменяется `MINIO_ENDPOINT` в настройках мониторинга.
-
-### 4.4. Harbor
-
-```bash
-sudo bash deploy/infrastructure/harbor/start.sh \
-  192.168.1.57 \
-  "$PWD/data/deploy/infrastructure/harbor/harbor-offline-installer-v2.15.4.tgz"
-```
-
-Аргументы: адрес хоста, путь к архиву, необязательный каталог установки.
-Каталог по умолчанию — `/stage/harbor/installer/harbor`; он создаётся автоматически.
-Скрипт вызывает официальный `install.sh` и создаёт public-проекты
-`docker`, `ghcr`, `quay`, `k8s`, `charts`. Данные registry и БД размещаются в
-`/stage/harbor/data`, журналы — в `/stage/harbor/log`.
-Существующий `harbor.yml` сохраняется при повторном запуске.
-
-### 4.5. HAProxy, APT и NTP
-
-```bash
-docker compose -f deploy/infrastructure/api-lb/compose.yaml up -d
-docker compose -f deploy/infrastructure/apt/compose.yaml up -d
-docker compose -f deploy/infrastructure/ntp/compose.yaml up -d
-```
-
-HAProxy направляет TCP-соединения с порта `6443` на три control-plane из
-`deploy/infrastructure/api-lb/haproxy.cfg`. До запуска kube-apiserver недоступность
-backend-серверов ожидаема.
-
-APT-прокси не хранит зеркало и кэш пакетов. Nginx передаёт HTTP-запросы Debian
-в официальный CDN. При установке нод Ansible заменяет APT sources на этот адрес.
-
-NTP-контейнер Chrony использует готовый образ `cturra/ntp`, закреплённый digest,
-и раздаёт время инфраструктурного хоста без изменения его часов. Источник
-объявляется локальным со stratum 10. Корректность времени хоста проверяется через
-`timedatectl status`; внешний UDP-порт `123` должен быть свободен.
-
-### 4.6. Импорт образов и Helm-чартов
-
-```bash
-read -rsp 'Harbor password: ' harbor_password; echo
-printf '%s' "$harbor_password" | ./data/tools/crane auth login \
-  192.168.1.57:8080 --insecure --username admin --password-stdin
-printf '%s' "$harbor_password" | ./data/tools/helm registry login \
-  192.168.1.57:8080 --plain-http --username admin --password-stdin
-unset harbor_password
-bash deploy/scripts/import-images.sh --registry 192.168.1.57:8080 --insecure ./data
-bash deploy/scripts/import-charts.sh --registry 192.168.1.57:8080 --plain-http ./data
-```
-
-Registry mapping: `docker.io → docker`, `ghcr.io → ghcr`, `quay.io → quay`,
-`registry.k8s.io → k8s`. Имена repositories сохраняются, включая `library/`.
-Containerd на нодах направляет запросы исходных registry в Harbor по HTTP.
-Чарты Cilium, MetalLB и Argo CD загружаются из бандла в OCI-проект `charts`.
-Ansible устанавливает их из Harbor с фиксированными версиями. В UI Harbor:
-`Projects → charts → cilium / metallb / argo-cd` — артефакты и их версии.
-Для уже установленного Harbor проект `charts` создаётся один раз как Public
-через `Projects → New Project`; при новой установке его создаёт `start.sh`.
-
-## 5. Создание VM и inventory
-
-### 5.1. Конфигурация
-
-Параметры задаются в `deploy/infrastructure/vms/config.json`.
-
-| Поле | Назначение |
+| Inventory setting | What to set |
 | --- | --- |
-| `image` | Путь к qcow2 относительно каталога config |
-| `directory` | Каталог дисков и cloud-init, по умолчанию `/stage/vms` |
-| `infra_ip`, `ntp_server` | Адреса инфраструктуры и NTP |
-| `network` | Имя сети, bridge, subnet, gateway и DNS |
-| `defaults` | CPU, RAM, диск, пользователь, пароль, SSH-ключ |
-| `nodes` | Список узлов, роли, адреса и переопределения defaults |
-| `metallb_pool`, `argocd_ip` | Пул сервисов и адрес Argo CD |
+| `control_plane` and `workers` | One control plane for a non-HA install; normally **three** or **five** for stacked-etcd HA, plus at least one worker. Use distinct IPv4 `ansible_host` values and stable Kubernetes-compatible inventory names; Ansible sets the node hostnames to those names. The first listed control plane bootstraps the cluster, then the others join one at a time. |
+| `control_plane_endpoint` | Stable `DNS-name:6443` or `VIP:6443` reachable from controller and nodes. For HA, configure an external TCP load balancer **before** running kubeadm, with every control-plane address on `:6443` as backend and health checks removing unavailable backends. For a single control plane, the node address may be used directly. Do not use MetalLB for this endpoint. |
+| `ansible_user`, `ansible_become`, `ansible_python_interpreter` | Set your SSH identity, privilege escalation and node Python. Load SSH keys into your agent and verify host keys beforehand. Use `--ask-become-pass` if required. |
+| `cluster_name`, `pod_subnet`, `service_subnet` | Use a distinct cluster name (also sent as a metrics label). Pick non-overlapping Pod and Service CIDRs that do not overlap with node or other routed networks. Ensure node-to-node routing and the chosen Cilium data path work on these hosts. |
+| `harbor_registry`, `harbor_chart_project`, `internal_ca_file` | Set `host[:port]` (no scheme), the imported Helm OCI project, and optionally a controller path to a PEM root CA. Keep `harbor_plain_http` and `harbor_skip_tls_verify` false for HTTPS. |
+| `ntp_server` | Your reachable internal time source (hostname or IP); configure it before bootstrapping certificates. |
+| `node_package_source`, `apt_manage_sources` | Pick `bundle` or `apt`. Default `apt_manage_sources: false` leaves existing APT configuration alone. If set to `true`, the playbook backs up and replaces existing sources with the configured `apt_main_repo_url`, `apt_security_repo_url` and `apt_archive_keyring`. For a differently structured internal repository, preconfigure the nodes and leave this false. |
+| `cilium_operator_replicas` | Set `2` if there are enough eligible nodes; the global default is `1`. |
+| `thanos_remote_write_url`, `monitoring_storage_class`, `monitoring_wal_size` | Set the reachable Receive URL including `/api/v1/receive`, and the agent WAL volume class/size. To carry auth/TLS references, override `monitoring_remote_write` with a complete Prometheus Operator `remoteWrite` list whose first entry targets that Receive endpoint. Pre-create any referenced Secret in `monitoring`; no S3 keys are needed in Kubernetes. |
+| `metallb_ip_address_pool`, `argocd_publish_loadbalancer`, `argocd_ip` | MetalLB is optional for this workflow. For L2 mode, reserve unused addresses on the node L2 network, outside DHCP. Keep Argo CD as ClusterIP unless a LoadBalancer is required. If enabling it, reserve `argocd_ip` in the pool. By default Argo CD serves TLS. |
 
-Количество VM определяется списком `nodes`. Kubernetes-плейбуки рассчитаны на
-три control-plane и один или более workers. Поля `cpu`, `ram_gib`, `disk_gib`,
-`user`, `password`, `ssh_public_key`, `ssh_password_auth` могут переопределяться
-для каждого узла. Изменение параметров существующей VM требует пересоздания.
+The automated preflight checks the inventory and artifact pins. It cannot prove DNS, load-balancer health, firewall rules, or quorum. Test those separately. Three VMs on a single hypervisor are a lab, not infrastructure HA. To tolerate failure of a physical host, place control-plane members and the API load balancer across independent failure domains. The optional local-path storage is node-local and is not HA.
 
-### 5.2. Создание и проверка
+## 4. Deploy in stages
 
-```bash
-ansible-playbook -i localhost, deploy/ansible/playbooks/create-vms.yml --check
-ansible-playbook -i localhost, deploy/ansible/playbooks/create-vms.yml
-cp /stage/vms/hosts.yml deploy/ansible/inventory/hosts.yml
-virsh -c qemu:///system list --all
-```
-
-Плейбук выполняется локально, создаёт VM и сеть, включает autostart и формирует
-inventory. Другой config передаётся через `-e vm_config_file=/absolute/path/config.json`.
-При изменении адресов control-plane список backend-серверов HAProxy сверяется с
-`/stage/vms/haproxy-backend.txt`; после изменения `haproxy.cfg` выполняется
-`docker compose -f deploy/infrastructure/api-lb/compose.yaml restart`.
-
-Повторный запуск создаёт новые и запускает остановленные VM, не заменяя их диски.
-Полное пересоздание удаляет VM из текущего списка и их данные:
+Check SSH and the release first:
 
 ```bash
-ansible-playbook -i localhost, deploy/ansible/playbooks/create-vms.yml -e vm_recreate=true -e vm_become=true --ask-become-pass
+ansible -i "$INVENTORY" 'control_plane:workers' -m ping
+ansible-playbook -i "$INVENTORY" "$ANSIBLE_DIR/playbooks/verify-data.yml" -e "data_dir=$DATA_DIR"
 ```
 
-`vm_become=true` запускает операцию создания/пересоздания через sudo;
-`--ask-become-pass` запрашивает пароль пользователя инфраструктурного хоста.
-Это требуется для каталогов VM, принадлежащих root. Проверка конфигурации
-выполняется от текущего пользователя. Права на удаление каталогов проверяются
-до остановки VM.
-
-Для восстановления создания, прерванного до регистрации VM, применяется
-`-e vm_recover_incomplete=true`. Незавершённые каталоги сохраняются в резервную
-копию `.incomplete-*`. После пересоздания обновляется inventory.
-
-Для заранее предоставленных VM вместо создания используется копия
-`deploy/ansible/inventory/ha.example.yml` в `hosts.yml` с фактическими адресами.
-На VM требуются Debian 12 amd64, статическая сеть, Python 3, SSH и sudo.
-
-### 5.3. Проверка SSH
-
-Первое подключение сохраняет проверенные SSH host keys:
+The following are bootstrap playbooks for a **new** cluster, not an in-place Kubernetes upgrade procedure. Do not use `--limit` during initial bootstrap; the plays pass join credentials between the selected hosts.
 
 ```bash
-for ip in 10.10.0.11 10.10.0.12 10.10.0.13 10.10.0.21 10.10.0.22; do
-  ssh "deploy@$ip" true
-done
-ansible -i deploy/ansible/inventory/hosts.yml all -m ping
+run() {
+  local playbook="$1"
+  shift
+  ansible-playbook -i "$INVENTORY" "$ANSIBLE_DIR/playbooks/$playbook.yml" -e "data_dir=$DATA_DIR" "$@"
+}
+
+run install-cluster       # verify → prepare → kubeadm init → join control planes → join workers
+run configure-cilium      # install Pod networking and wait for every inventory node to be Ready
+run install-storage       # optional if you already provide the WAL StorageClass
+# run install-loadbalancer  # only when using a configured MetalLB pool
+run install-monitoring   # CRDs + Operator + Agent + exporters, no in-cluster Grafana
+run install-argocd       # final bootstrap stage
 ```
 
-Отпечатки сверяются с консолью VM перед подтверждением. После пересоздания
-старый ключ удаляется командой `ssh-keygen -R <IP>`, новый проверяется повторно.
-Результат Ansible для каждого узла — `SUCCESS` и `pong`.
+Alternatively, after `run install-cluster`, run `run install-addons` for the normal ordered add-ons. The aggregate play skips MetalLB when the pool is not set; use `run install-addons --skip-tags storage` if using an existing StorageClass. When adding application-specific values that change chart images, put them in the versioned chart values and rebuild so CI includes the new images.
 
-## 6. Порядок выполнения Ansible
+To run the following `kubectl` checks from the controller, use your Kubernetes access workflow. For initial bootstrap only, the `admin.conf` on the first control plane contains cluster-admin credentials. If you retrieve it, store it in a private local directory with mode `0600`, point `KUBECONFIG` at it explicitly, and keep it out of Git and release artifacts.
 
-| Этап | Плейбук | Действие |
-| --- | --- | --- |
-| 1 | `create-vms.yml` | Создание тестовых VM, сети и inventory |
-| 2 | `install-cluster.yml` | Проверка bundle, подготовка ОС, kubeadm init и join |
-| 3 | `configure-cilium.yml` | Установка CNI и ожидание Ready всех узлов |
-| 4 | `install-storage.yml` | Local-path и default StorageClass |
-| 5 | `install-loadbalancer.yml` | MetalLB и L2-пул адресов |
-| 6 | `install-monitoring.yml` | Prometheus Agent, node-exporter, kube-state-metrics |
-| 7 | `install-argocd.yml` | Argo CD и внешний сервис MetalLB |
+### Metrics: external Grafana, Thanos and S3
 
-Следующий этап выполняется после успешного завершения предыдущего.
-`prepare-nodes.yml` входит в `install-cluster.yml` и отдельно не требуется.
+Before installing monitoring, provision Thanos Receive, Query and Store Gateway, an S3/S3-compatible bucket and a single Compactor for that bucket. Use your existing service or the optional Compose example in `deploy/infrastructure/monitoring/`. The agent scrapes through ServiceMonitors and sends samples to **Receive** using Prometheus `remote_write`. Receive serves recent samples and uploads completed TSDB blocks to **S3**. Store Gateway serves historical blocks to **Query**. External Grafana uses the **Query** HTTP URL as a Prometheus data source, not the Receive URL or the bucket itself.
 
-## 7. Установка Kubernetes и дополнений
-
-### 7.1. Установка кластера
+To run only Thanos from the supplied example, load the Thanos image on the monitoring host with `docker load -i "$DATA_DIR/repositories/registry/images/archives/quay.io_thanos_thanos_v0.39.2.tar"`, create a private object-store config from `objstore.example.yaml` (store it as `objstore.local.yaml` or set `THANOS_OBJSTORE_CONFIG`), then run the Compose file with an edited `.env`:
 
 ```bash
-ansible-playbook -i deploy/ansible/inventory/hosts.yml deploy/ansible/playbooks/install-cluster.yml
+cd "$DATA_DIR/deploy/infrastructure/monitoring"
+cp -n .env.example .env
+cp -n objstore.example.yaml objstore.local.yaml
+chmod 600 objstore.local.yaml
+# Set the bucket, endpoint, credentials or identity, and internal listener address.
+docker compose up -d --pull never receive store compact query
 ```
 
-Плейбук последовательно вызывает:
+Allow Pods to reach Receive and Grafana to reach Query; for HTTPS URLs terminate TLS at your private gateway or use an existing secured Thanos deployment. The optional Compose example itself serves HTTP. For a custom TLS/auth gateway, use kube-prometheus-stack remote-write settings and Secret references. The agent's PVC buffers remote write outages; it is not long-term storage. With the example two-hour Receive block duration, S3 upload is **not immediate**.
 
-1. `verify-data.yml`: проверка bundle на controller без sudo.
-2. `prepare-nodes.yml`: настройка APT sources, перенос `.deb` и бинарников,
-   установка зависимостей, настройка Chrony, containerd, kubelet, swap и sysctl.
-3. `init-control-plane.yml`: `kubeadm init` на cp-01.
-4. `join-control-planes.yml`: присоединение cp-02 и cp-03.
-5. `join-workers.yml`: присоединение workers.
+After deployment, check `kubectl -n monitoring get prometheusagents,pods,pvc`, then test Grafana (or Query's UI) with `up{cluster="private-k8s"}` and `count(kube_node_info{cluster="private-k8s"})`. Confirm that the bucket receives blocks after the first block interval and that Query can read history through Store Gateway. Agent mode does not evaluate recording/alerting rules; use Grafana alerting or a separate rules service if needed.
 
-APT sources сохраняются в `/etc/apt/airgap-source-backup`. Установка зависимостей
-из bundle использует `apt-get --no-download`, отключённые sources и каталог
-переданных `.deb` в качестве кэша. Разрешена замена `systemd-timesyncd` на Chrony;
-остальные удаления пакетов отклоняются предварительной проверкой.
-Обычные последующие APT-запросы используют локальный прокси.
+### Argo CD: hand off to internal Git
 
-Артефакты копируются в `/opt/k8s-airgap`; Helm и charts размещаются на cp-01.
-До установки CNI состояния `NotReady` у нод и `Pending` у CoreDNS ожидаемы.
-Повторный запуск не выполняет `kubeadm reset`; плейбуки предназначены для
-первичного развёртывания, а не обновления версии существующего кластера.
-
-### 7.2. Cilium и доступ с controller
+By default the service is internal. Use an approved internal ingress or a local port-forward for first access:
 
 ```bash
-ansible-playbook -i deploy/ansible/inventory/hosts.yml deploy/ansible/playbooks/configure-cilium.yml
+kubectl -n argocd port-forward svc/argocd-server 8443:443
 ```
 
-Cilium работает в VXLAN mode с kube-proxy. Плейбук ожидает Ready всех узлов.
-Копирование административного kubeconfig на хост:
+Create an Argo CD Project and Application for your **internal** Git endpoint, install the repo CA/credentials as appropriate, and make sure application images and OCI dependencies are imported before sync. `deploy/argocd/airgap-demo.yaml` is a public-Git lab example, **not** applied by the playbooks. Rewrite both its project allowlist and `repoURL` before using it in a private network. Manage workloads with Argo CD after bootstrap.
+
+## 5. Optional local lab and repository checks
+
+`deploy/infrastructure/vms/config.json` and `create-vms.yml` describe a local libvirt lab. Supply a verified Debian 12 genericcloud amd64 qcow2 separately (it is not shipped). Use `create-vms.yml --check` first. The lab uses NAT, optional Harbor, an APT proxy that **requires internet access**, NTP, HAProxy, MinIO and the external monitoring Compose profile. See `deploy/ansible/inventory/ha.example.yml` for lab settings. For the optional Compose Grafana/PostgreSQL pair set the two passwords and run with `--profile lab-grafana`. Do not use the lab HTTP settings in a private production deployment.
+
+With `ansible-core`, PyYAML, Jinja2, `yamllint`, `shellcheck`, `zstd` and optionally Docker Compose available:
 
 ```bash
-mkdir -p "$HOME/.kube"
-chmod 700 "$HOME/.kube"
-ansible -i deploy/ansible/inventory/hosts.yml 'control_plane[0]' -b -m ansible.builtin.fetch \
-  -a "src=/etc/kubernetes/admin.conf dest=$HOME/.kube/airgap.conf flat=true"
-chmod 600 "$HOME/.kube/airgap.conf"
-export KUBECONFIG="$HOME/.kube/airgap.conf"
-export PATH="$PWD/data/tools:$PATH"
-kubectl get nodes -o wide
+bash .github/scripts/validate.sh
 ```
 
-Конфиг содержит адрес API `https://192.168.1.57:6443` и права администратора.
-Существующий `~/.kube/config` не заменяется. В новом терминале переменные
-`KUBECONFIG` и `PATH` задаются повторно из корня проекта.
-Для установленного на хосте k9s:
-
-```bash
-k9s --kubeconfig "$HOME/.kube/airgap.conf"
-```
-
-### 7.3. Локальное хранилище
-
-```bash
-ansible-playbook -i deploy/ansible/inventory/hosts.yml deploy/ansible/playbooks/install-storage.yml
-kubectl get storageclass
-kubectl -n local-path-storage get pods
-```
-
-StorageClass `local-path` назначается default. Режим `WaitForFirstConsumer`
-создаёт том после назначения использующего его pod на узел.
-
-### 7.4. MetalLB
-
-```bash
-ansible-playbook -i deploy/ansible/inventory/hosts.yml deploy/ansible/playbooks/install-loadbalancer.yml
-kubectl -n metallb-system get pods,ipaddresspools,l2advertisements
-```
-
-Плейбук устанавливает MetalLB и настраивает L2Advertisement для пула из inventory.
-Сервисы приложений могут получать отдельные адреса через тип `LoadBalancer`.
-
-### 7.5. Мониторинг
-
-```bash
-ansible-playbook -i deploy/ansible/inventory/hosts.yml deploy/ansible/playbooks/install-monitoring.yml
-kubectl -n monitoring get pods,pvc
-curl -fsSG http://192.168.1.57:10902/api/v1/query \
-  --data-urlencode 'query=up{cluster="airgap"}'
-```
-
-Prometheus Agent собирает метрики ОС, kubelet/cAdvisor и kube-state-metrics,
-отправляя их в `thanos_remote_write_url`. WAL хранится на PVC размером 2 ГиБ;
-максимальное время удержания — 24 часа. Потеря тома или длительная недоступность
-Receive может привести к потере ещё не отправленных метрик.
-
-Дашборд [Airgap Kubernetes](http://192.168.1.57:3000/d/airgap) содержит 18 панелей:
-состояния нод и pod’ов, CPU/RAM, диски, сеть, рестарты, наиболее ресурсоёмкие pod’ы
-и requests относительно allocatable. JSON находится в
-`deploy/infrastructure/monitoring/dashboards/cluster.json` и загружается Grafana
-автоматически. Метрики в Grafana подтверждают путь Agent → Receive → Query;
-блоки в MinIO после закрытия подтверждают работу долговременного хранения.
-
-Дополнительный каталоговый вариант:
-[Kubernetes / Views / Global — Grafana Labs, ID 15757](https://grafana.com/grafana/dashboards/15757-kubernetes-views-global/).
-Импорт выполняется через **Dashboards → New → Import**, datasource — **Thanos**.
-Для закрытой сети используется заранее скачанный JSON. Этот дашборд рассчитан
-на kube-prometheus-stack; запросы и labels могут потребовать адаптации.
-
-### 7.6. Argo CD
-
-```bash
-ansible-playbook -i deploy/ansible/inventory/hosts.yml deploy/ansible/playbooks/install-argocd.yml
-kubectl -n argocd get pods,svc
-kubectl -n argocd get secret argocd-initial-admin-secret \
-  -o jsonpath='{.data.password}' | base64 -d
-printf '\n'
-```
-
-Интерфейс: **http://10.10.0.240**, пользователь `admin`, пароль — из секрета выше.
-Поды должны иметь статус Running и готовность всех контейнеров, сервис
-`argocd-public` — EXTERNAL-IP `10.10.0.240`. Сервис опубликован по HTTP на порту 80
-с отключённой выдачей NodePorts. После первого входа начальный пароль изменяется.
-
-Проверка HTTP с инфраструктурного хоста:
-
-```bash
-curl --noproxy '*' -I http://10.10.0.240
-```
-
-Успешный вход подтверждает доступность интерфейса; первое приложение со статусами
-`Synced` и `Healthy` подтверждает полный цикл развёртывания.
-Последующие приложения устанавливаются через Argo CD. В закрытом контуре для
-этого необходим доступный Git-репозиторий и образы приложений в Harbor.
-
-## 8. Демонстрация GitOps и отчётные материалы
-
-Демо-приложение размещается в этом же репозитории, каталог
-`deploy/argocd/apps/airgap-demo`. Argo CD отслеживает только этот путь в ветке `main`.
-В модели закрытого контура предполагается доступный внутренний Git, в том числе
-приватный; для демонстрации его роль выполняет GitHub-репозиторий
-`https://github.com/bralbral/k8s-airgap.git`. Учётные данные приватного репозитория
-регистрируются в Argo CD вне Git. Это допущение требует доступа Argo CD к GitHub
-и не означает полной сетевой изоляции.
-
-После публикации новых манифестов в `main`:
-
-```bash
-kubectl apply -f deploy/argocd/airgap-demo.yaml
-kubectl -n argocd get application airgap-demo -w
-```
-
-Ожидаемый результат — `Synced / Healthy`. Приложение содержит две реплики BusyBox
-HTTP, ConfigMap с HTML и сервис MetalLB **http://10.10.0.241**. Образ уже входит
-в bundle; манифесты приложения применяет Argo CD. Команда выше регистрирует
-только AppProject и Application. Доступ к странице предусмотрен с хоста стенда.
-
-| Материал | Содержание |
-| --- | --- |
-| [Демо-приложение](docs/demo.md) | Установка, проверка и изменение v1 → v2 через Git |
-| [Презентация PowerPoint](docs/presentation/k8s-airgap.pptx) | 14 слайдов с архитектурой и заметками докладчика |
-| [Презентация PDF](docs/presentation/k8s-airgap.pdf) | Версия для просмотра и показа |
-| [Сценарий видео](docs/video-script.md) | Очистка стенда, установка инфраструктуры и кластера с нуля, проверки |
-
-Исходник презентации — `docs/presentation/build.py`; генерация требует
-`python-pptx`. Запись видео выполняется отдельно по сценарию, готовый ролик
-не входит в репозиторий.
-
-## 9. Эксплуатация и проверка проекта
-
-Docker и libvirt должны запускаться автоматически. У инфраструктурных сервисов
-заданы restart policies, у VM и виртуальной сети — autostart. Проверка после
-перезагрузки хоста:
-
-```bash
-docker compose ls --all
-virsh -c qemu:///system list --all
-kubectl --kubeconfig "$HOME/.kube/airgap.conf" get nodes
-```
-
-Повторный запуск отдельного Compose сохраняет данные в `/stage`:
-
-```bash
-docker compose -f deploy/infrastructure/monitoring/compose.yaml up -d
-docker compose -f deploy/infrastructure/monitoring/compose.yaml ps
-docker compose -f deploy/infrastructure/monitoring/compose.yaml logs --tail=100
-```
-
-Harbor управляется сгенерированным официальным Compose:
-
-```bash
-sudo docker compose -f /stage/harbor/installer/harbor/docker-compose.yml up -d
-sudo docker compose -f /stage/harbor/installer/harbor/docker-compose.yml ps
-```
-
-При ошибке подключения к syslog `127.0.0.1:1514` сначала запускается сервис `log`:
-
-```bash
-sudo docker compose -f /stage/harbor/installer/harbor/docker-compose.yml up -d log
-```
-
-После готовности логгера повторяется запуск всего Harbor. Повторная установка
-из архива для обычного перезапуска не требуется.
-
-Проверка репозитория без загрузки upstream-артефактов:
-
-```bash
-# Требуются ansible-core, PyYAML, Jinja2, yamllint, shellcheck и zstd.
-source .venv/bin/activate
-.github/scripts/validate.sh
-```
-
-Проверка охватывает shell/YAML, согласованность версий, Compose, Ansible syntax,
-рендеринг манифестов и упаковку/распаковку тестового release с контролем повреждений.
-Полная загрузка upstream-артефактов проверяется workflow сборки bundle.
+This checks shell/YAML, inventory topology, the offline wiring, Compose and the packaging/verification round trip with fixture assets. It does not replace a fresh end-to-end deployment with public egress denied.

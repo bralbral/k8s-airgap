@@ -12,6 +12,6 @@ spec:
     app.kubernetes.io/name: argocd-server
     app.kubernetes.io/instance: argocd
   ports:
-    - name: http
-      port: 80
+    - name: {{ 'http' if argocd_server_insecure | bool else 'https' }}
+      port: {{ 80 if argocd_server_insecure | bool else 443 }}
       targetPort: 8080

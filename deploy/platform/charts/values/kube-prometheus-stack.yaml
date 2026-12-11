@@ -1,0 +1,37 @@
+---
+# Shared by CI image discovery and the actual installation. Keep changes that
+# affect workloads/images here; inventory overrides only remote write and WAL.
+fullnameOverride: airgap-monitoring
+grafana:
+  enabled: false
+alertmanager:
+  enabled: false
+defaultRules:
+  create: false
+crds:
+  enabled: true
+  upgradeJob:
+    enabled: false
+prometheusOperator:
+  tls:
+    enabled: false
+  admissionWebhooks:
+    enabled: false
+# kubeadm binds these endpoints to localhost by default. Do not change that
+# simply to let the agent scrape them.
+kubeEtcd:
+  enabled: false
+kubeControllerManager:
+  enabled: false
+kubeScheduler:
+  enabled: false
+prometheus-node-exporter:
+  fullnameOverride: airgap-node-exporter
+kube-state-metrics:
+  fullnameOverride: airgap-kube-state-metrics
+prometheus:
+  enabled: true
+  agentMode: true
+  prometheusSpec:
+    replicas: 1
+    scrapeInterval: 30s

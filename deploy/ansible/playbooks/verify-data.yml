@@ -1,5 +1,5 @@
 ---
-- name: Verify the downloaded bundle on the Ansible controller
+- name: Validate cluster inventory and release on the controller
   hosts: localhost
   connection: local
   become: false
@@ -7,14 +7,57 @@
   vars:
     # Inventory ansible_become overrides the play-level become keyword.
     ansible_become: false
-    data_dir: "{{ playbook_dir }}/../../../data"
+    cp_nodes: "{{ groups.get('control_plane', []) }}"
+    worker_nodes: "{{ groups.get('workers', []) }}"
   tasks:
-    - name: Check bundle checksums and required offline artifacts
-      ansible.builtin.command:
-        argv: [bash, "{{ playbook_dir }}/../../scripts/verify-bundle.sh", "{{ data_dir }}"]
-      changed_when: false
-    - name: Require the Kubernetes version expected by this checkout
+    - name: Validate the requested topology before contacting the nodes
       ansible.builtin.assert:
         that:
-          - "('KUBERNETES_VERSION=' ~ hostvars[groups['control_plane'][0]].kube_version) in lookup('file', data_dir ~ '/manifest.env').splitlines()"
-        fail_msg: Use automation from the same release as the downloaded data.
+          - cp_nodes | length >= 1
+          - (cp_nodes | length) % 2 == 1
+          - worker_nodes | length >= 1
+          - cp_nodes | intersect(worker_nodes) | length == 0
+        fail_msg: Use one or an odd number of control-plane nodes (typically three or five), and at least one distinct worker.
+
+    - name: Validate inventory node names and advertised addresses
+      ansible.builtin.assert:
+        that:
+          - item is match('^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$')
+          - hostvars[item].ansible_host is defined
+          - hostvars[item].ansible_host is match('^([0-9]{1,3}\\.){3}[0-9]{1,3}$')
+        fail_msg: Each node must have a Kubernetes-compatible inventory name and an explicit IPv4 ansible_host.
+      loop: "{{ cp_nodes + worker_nodes }}"
+
+    - name: Validate unique node addresses and the Kubernetes API endpoint
+      ansible.builtin.assert:
+        that:
+          - (cp_nodes + worker_nodes) | map('extract', hostvars, 'ansible_host') | unique | length == (cp_nodes + worker_nodes) | length
+          - primary.control_plane_endpoint | default('') is match('^[a-zA-Z0-9.-]+:[0-9]{1,5}$')
+          - primary.harbor_registry | default('') is match('^[a-zA-Z0-9.-]+(:[0-9]{1,5})?$')
+          - primary.cluster_name is match('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')
+        fail_msg: Set unique node IPs, the stable API host:port, a DNS-compatible cluster_name and a Harbor host[:port].
+      vars:
+        primary: "{{ hostvars[cp_nodes[0]] }}"
+
+    - name: Check bundle checksums and required offline artifacts
+      ansible.builtin.command:
+        argv: [bash, "{{ playbook_dir }}/../../scripts/verify-bundle.sh", "{{ release_data_dir }}"]
+      changed_when: false
+      check_mode: false
+      vars:
+        release_data_dir: "{{ hostvars[cp_nodes[0]].data_dir }}"
+
+    - name: Require the release pins expected by this checkout
+      ansible.builtin.assert:
+        that:
+          - lookup('ansible.builtin.file', release_data_dir ~ '/manifest.env') == lookup('ansible.builtin.file', playbook_dir ~ '/../../../config/versions.env')
+          - ('KUBERNETES_VERSION=' ~ primary.kube_version) in release_versions
+          - ('CILIUM_CHART_VERSION=' ~ (primary.cilium_chart_version | string)) in release_versions
+          - ('METALLB_VERSION=' ~ (primary.metallb_version | string)) in release_versions
+          - ('ARGO_CD_CHART_VERSION=' ~ (primary.argocd_chart_version | string)) in release_versions
+          - ('PROMETHEUS_STACK_CHART_VERSION=' ~ (primary.prometheus_stack_chart_version | string)) in release_versions
+        fail_msg: Use the automation and version pins from the same verified GitHub Release as the bundle.
+      vars:
+        primary: "{{ hostvars[cp_nodes[0]] }}"
+        release_data_dir: "{{ primary.data_dir }}"
+        release_versions: "{{ lookup('ansible.builtin.file', release_data_dir ~ '/manifest.env').splitlines() }}"

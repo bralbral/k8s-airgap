@@ -66,7 +66,9 @@
       when: inventory_hostname != first_control_plane
 
     - name: Join control-plane node
-      ansible.builtin.command: "{{ primary_control_plane_join_command }}"
+      ansible.builtin.command: >-
+        {{ primary_control_plane_join_command }}
+        --apiserver-advertise-address {{ ansible_host | quote }}
       args:
         creates: /etc/kubernetes/admin.conf
       no_log: true

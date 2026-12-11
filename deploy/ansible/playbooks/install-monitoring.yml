@@ -1,22 +1,47 @@
 ---
-- name: Install cluster metrics exporters and a Prometheus agent
+- name: Install Prometheus Operator and a cluster metrics agent
   hosts: control_plane[0]
   become: true
+  gather_facts: false
   tasks:
-    - name: Render the agent and exporters
+    - name: Require an external remote-write endpoint
+      ansible.builtin.assert:
+        that:
+          - thanos_remote_write_url is match('^https?://[^\\s/]+/\\S+$')
+        fail_msg: Set thanos_remote_write_url to the internal Thanos Receive endpoint (including the path).
+
+    - name: Render agent WAL and remote-write settings
       ansible.builtin.template:
-        src: ../templates/monitoring.yaml.j2
-        dest: /root/monitoring.yaml
+        src: ../templates/monitoring-values.yaml.j2
+        dest: /root/airgap-monitoring-values.yaml
         mode: '0600'
-    - name: Apply monitoring resources
-      ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f /root/monitoring.yaml
-      changed_when: true
-    - name: Restart the agent to pick up scrape configuration changes
+      no_log: true
+
+    - name: Install the chart from Harbor
       ansible.builtin.command: >-
-        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n monitoring rollout restart statefulset/prometheus-agent
+        {{ bundle_root }}/tools/helm upgrade --install monitoring
+        oci://{{ harbor_registry }}/{{ harbor_chart_project }}/kube-prometheus-stack
+        --version {{ prometheus_stack_chart_version }}
+        {{ '--plain-http' if harbor_plain_http else '' }}
+        {{ '--insecure-skip-tls-verify' if harbor_skip_tls_verify else '' }}
+        --kubeconfig /etc/kubernetes/admin.conf
+        --namespace monitoring --create-namespace --wait --timeout 10m
+        --values {{ bundle_root }}/repositories/registry/charts/values/kube-prometheus-stack.yaml
+        --values /root/airgap-monitoring-values.yaml
       changed_when: true
-    - name: Wait for monitoring workloads
+
+    - name: Wait for the Operator to create the agent StatefulSet
+      ansible.builtin.command: >-
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n monitoring wait --for=create
+        statefulset/prometheus-agent-airgap-monitoring-prometheus --timeout=2m
+      changed_when: false
+
+    - name: Wait for Prometheus Operator, exporters and the generated agent
       ansible.builtin.command: >-
         kubectl --kubeconfig=/etc/kubernetes/admin.conf -n monitoring rollout status {{ item }} --timeout=5m
-      loop: [statefulset/prometheus-agent, daemonset/node-exporter, deployment/kube-state-metrics]
+      loop:
+        - deployment/airgap-monitoring-operator
+        - deployment/airgap-kube-state-metrics
+        - daemonset/airgap-node-exporter
+        - statefulset/prometheus-agent-airgap-monitoring-prometheus
       changed_when: false

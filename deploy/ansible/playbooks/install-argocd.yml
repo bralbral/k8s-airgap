@@ -6,28 +6,32 @@
     - name: Install Argo CD from Harbor
       ansible.builtin.command: >-
         {{ bundle_root }}/tools/helm upgrade --install argocd
-        oci://{{ harbor_registry }}/charts/argo-cd
+        oci://{{ harbor_registry }}/{{ harbor_chart_project }}/argo-cd
         --version {{ argocd_chart_version }}
         {{ '--plain-http' if harbor_plain_http else '' }}
         {{ '--insecure-skip-tls-verify' if harbor_skip_tls_verify else '' }}
         --kubeconfig /etc/kubernetes/admin.conf
         --namespace argocd --create-namespace --wait --timeout 10m
         --values {{ bundle_root }}/repositories/registry/charts/values/argo-cd.yaml
+        --set-string 'configs.params.server\.insecure={{ argocd_server_insecure | bool | lower }}'
       changed_when: true
-    - name: Render a LoadBalancer Service without NodePorts
-      ansible.builtin.template:
-        src: ../templates/argocd-service.yaml.j2
-        dest: /root/argocd-service.yaml
-        mode: '0600'
-    - name: Expose Argo CD on its reserved MetalLB address
-      ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f /root/argocd-service.yaml
-      changed_when: true
-    - name: Wait for MetalLB to assign the requested IP
-      ansible.builtin.command: >-
-        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n argocd get service argocd-public
-        -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
-      register: argocd_address
-      changed_when: false
-      until: argocd_address.stdout == argocd_ip
-      retries: 30
-      delay: 5
+    - name: Optionally publish Argo CD via MetalLB
+      when: argocd_publish_loadbalancer | bool
+      block:
+        - name: Render a LoadBalancer Service without NodePorts
+          ansible.builtin.template:
+            src: ../templates/argocd-service.yaml.j2
+            dest: /root/argocd-service.yaml
+            mode: '0600'
+        - name: Expose Argo CD on its reserved MetalLB address
+          ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f /root/argocd-service.yaml
+          changed_when: true
+        - name: Wait for MetalLB to assign the requested IP
+          ansible.builtin.command: >-
+            kubectl --kubeconfig=/etc/kubernetes/admin.conf -n argocd get service argocd-public
+            -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
+          register: argocd_address
+          changed_when: false
+          until: argocd_address.stdout == argocd_ip
+          retries: 30
+          delay: 5

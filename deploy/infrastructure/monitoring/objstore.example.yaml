@@ -1,0 +1,10 @@
+---
+type: S3
+config:
+  bucket: thanos
+  endpoint: s3.example.internal:443
+  # Prefer workload credentials when supported by your deployment.
+  access_key: ''
+  secret_key: ''
+  insecure: false
+  # For a lab-only MinIO over HTTP, set insecure: true and use its actual endpoint.

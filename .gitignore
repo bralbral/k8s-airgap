@@ -10,6 +10,7 @@ deploy/ansible/inventory/hosts.yml
 *.part
 .idea/
 **/.env
+**/objstore.local.yaml
 __pycache__/
 
 .venv/

@@ -1,13 +1,13 @@
 Types: deb
-URIs: {{ apt_repo_url }}/debian
+URIs: {{ apt_main_repo_url }}
 Suites: bookworm bookworm-updates
 Components: main contrib non-free non-free-firmware
 Architectures: amd64
-Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+Signed-By: {{ apt_archive_keyring }}
 
 Types: deb
-URIs: {{ apt_repo_url }}/debian-security
+URIs: {{ apt_security_repo_url }}
 Suites: bookworm-security
 Components: main contrib non-free non-free-firmware
 Architectures: amd64
-Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+Signed-By: {{ apt_archive_keyring }}

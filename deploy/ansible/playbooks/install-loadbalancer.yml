@@ -6,7 +6,7 @@
     - name: Install MetalLB from Harbor
       ansible.builtin.command: >-
         {{ bundle_root }}/tools/helm upgrade --install metallb
-        oci://{{ harbor_registry }}/charts/metallb
+        oci://{{ harbor_registry }}/{{ harbor_chart_project }}/metallb
         --version {{ metallb_version }}
         {{ '--plain-http' if harbor_plain_http else '' }}
         {{ '--insecure-skip-tls-verify' if harbor_skip_tls_verify else '' }}

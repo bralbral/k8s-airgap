@@ -4,16 +4,13 @@ x-thanos: &thanos
   image: quay.io/thanos/thanos:v0.39.2
   restart: unless-stopped
   user: "0:0"
-x-object-store: &object-store |
-  type: S3
-  config:
-    bucket: thanos
-    endpoint: ${MINIO_ENDPOINT:-192.168.1.57:9000}
-    access_key: |-
-      ${MINIO_ACCESS_KEY:-minioadmin}
-    secret_key: |-
-      ${MINIO_SECRET_KEY:-Airgap2026!}
-    insecure: true
+x-object-store: &object-store
+  type: bind
+  source: ${THANOS_OBJSTORE_CONFIG:-./objstore.local.yaml}
+  target: /etc/thanos/objstore.yaml
+  read_only: true
+  bind:
+    create_host_path: false
 services:
   receive:
     <<: *thanos
@@ -23,36 +20,39 @@ services:
       - --tsdb.retention=24h
       - --tsdb.min-block-duration=2h
       - --tsdb.max-block-duration=2h
-      - --label=receive="stand-01"
+      - --label=receive="${THANOS_RECEIVE_NAME:-stand-01}"
       - --remote-write.address=0.0.0.0:10908
       - --http-address=0.0.0.0:10902
       - --grpc-address=0.0.0.0:10901
-      - --objstore.config
-      - *object-store
+      - --objstore.config-file=/etc/thanos/objstore.yaml
     ports: ["${BIND_ADDRESS:-0.0.0.0}:10908:10908"]
-    volumes: [/stage/thanos/receive:/data]
+    volumes:
+      - /stage/thanos/receive:/data
+      - *object-store
   store:
     <<: *thanos
     command:
       - store
       - --data-dir=/data
-      - --objstore.config
-      - *object-store
+      - --objstore.config-file=/etc/thanos/objstore.yaml
       - --http-address=0.0.0.0:10902
       - --grpc-address=0.0.0.0:10901
-    volumes: [/stage/thanos/store:/data]
+    volumes:
+      - /stage/thanos/store:/data
+      - *object-store
   compact:
     <<: *thanos
     command:
       - compact
       - --data-dir=/data
-      - --objstore.config
-      - *object-store
+      - --objstore.config-file=/etc/thanos/objstore.yaml
       - --wait
       - --retention.resolution-raw=30d
       - --retention.resolution-5m=90d
       - --retention.resolution-1h=365d
-    volumes: [/stage/thanos/compact:/data]
+    volumes:
+      - /stage/thanos/compact:/data
+      - *object-store
   query:
     <<: *thanos
     command:
@@ -62,12 +62,13 @@ services:
       - --endpoint=store:10901
     ports: ["${BIND_ADDRESS:-0.0.0.0}:10902:10902"]
   postgres:
+    profiles: [lab-grafana]
     image: postgres:17.6-alpine
     restart: unless-stopped
     environment:
       POSTGRES_DB: grafana
       POSTGRES_USER: grafana
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-Airgap2026!}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
     volumes: [/stage/grafana/postgres:/var/lib/postgresql/data]
     healthcheck:
       test: [CMD-SHELL, pg_isready -U grafana -d grafana]
@@ -75,6 +76,7 @@ services:
       timeout: 3s
       retries: 10
   grafana:
+    profiles: [lab-grafana]
     image: grafana/grafana:12.2.0
     restart: unless-stopped
     user: "0:0"
@@ -83,8 +85,8 @@ services:
       GF_DATABASE_HOST: postgres:5432
       GF_DATABASE_NAME: grafana
       GF_DATABASE_USER: grafana
-      GF_DATABASE_PASSWORD: ${POSTGRES_PASSWORD:-Airgap2026!}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-Airgap2026!}
+      GF_DATABASE_PASSWORD: ${POSTGRES_PASSWORD:-}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-}
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"

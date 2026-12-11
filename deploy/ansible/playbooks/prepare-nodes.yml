@@ -10,14 +10,35 @@
           - ansible_distribution == 'Debian'
           - ansible_distribution_major_version == '12'
           - ansible_architecture == 'x86_64'
-          - groups['control_plane'] | length == 3
-          - groups['workers'] | length >= 1
-        fail_msg: Requires Debian 12 amd64, three control-plane nodes and at least one worker.
+          - node_package_source in ['bundle', 'apt']
+          - ntp_server | length > 0
+        fail_msg: Requires Debian 12 amd64, a valid node_package_source and an internal ntp_server.
 
-    - name: Configure the local Debian APT proxy
+    - name: Install the private infrastructure CA
+      when: internal_ca_file | length > 0
+      block:
+        - name: Copy a trusted CA in PEM format
+          ansible.builtin.copy:
+            src: "{{ internal_ca_file }}"
+            dest: /usr/local/share/ca-certificates/k8s-airgap.crt
+            mode: '0644'
+          register: internal_ca
+        - name: Refresh the Debian certificate store
+          ansible.builtin.command: update-ca-certificates
+          when: internal_ca.changed
+          changed_when: true
+
+    - name: Optionally configure private Debian APT sources
       ansible.builtin.import_tasks: ../tasks/configure-apt.yml
       tags: [apt]
-      when: apt_proxy_enabled | default(true) | bool
+      when: (apt_manage_sources | bool) or (apt_proxy_enabled | default(false) | bool)
+
+    - name: Install prerequisites from the already configured private APT sources
+      ansible.builtin.apt:
+        name: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../../../config/packages.txt').splitlines() | reject('match', '^\\s*(#|$)') | list }}"
+        update_cache: true
+        install_recommends: false
+      when: node_package_source == 'apt'
 
     - name: Create directories for the transferred bundle
       ansible.builtin.file:
@@ -32,6 +53,7 @@
         dest: "{{ bundle_root }}/debian12-amd64.tar.gz"
         mode: '0644'
       register: deb_archive
+      when: node_package_source == 'bundle'
 
     - name: Copy node binaries from the controller before installing anything
       ansible.builtin.copy:
@@ -44,19 +66,21 @@
       ansible.builtin.file:
         path: "{{ bundle_root }}/debs"
         state: absent
-      when: deb_archive.changed
+      when: node_package_source == 'bundle' and deb_archive.changed
 
     - name: Create the unpack directory
       ansible.builtin.file:
         path: "{{ bundle_root }}/debs"
         state: directory
         mode: '0755'
+      when: node_package_source == 'bundle'
 
     - name: Unpack Debian packages on the node
       ansible.builtin.unarchive:
         remote_src: true
         src: "{{ bundle_root }}/debian12-amd64.tar.gz"
         dest: "{{ bundle_root }}/debs"
+      when: node_package_source == 'bundle'
 
     - name: Install Debian packages strictly from the transferred files
       ansible.builtin.shell: |
@@ -84,6 +108,7 @@
         DEBIAN_FRONTEND: noninteractive
         LC_ALL: C
       register: deb_install
+      when: node_package_source == 'bundle'
       changed_when: "'0 upgraded, 0 newly installed, 0 to remove' not in deb_install.stdout"
 
     - name: Configure an internal NTP source
