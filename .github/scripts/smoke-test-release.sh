@@ -73,6 +73,20 @@ PY
   done
   echo 'Inventory preflight for 1/3/5 control-plane nodes and rejection of 2: OK'
 
+  # Check real Ansible precedence, not just the example YAML values in isolation.
+  ANSIBLE_CONFIG="${test_root}/data/deploy/ansible/ansible.cfg" ansible-inventory \
+    -i "${test_root}/data/deploy/ansible/inventory/private.example.yml" --host cp-01 > "${test_root}/effective-inventory.json"
+  python3 - "${test_root}/effective-inventory.json" <<'PY'
+import json, pathlib, sys
+settings = json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert settings['ntp_server'] == 'ntp.example.internal'
+assert settings['cluster_name'] == 'private-k8s'
+assert settings['cilium_operator_replicas'] == 2
+assert settings['thanos_remote_write_url'] == 'https://receive.metrics.example.internal/api/v1/receive'
+assert settings['kube_version'].startswith('v')  # Defaults still fill absent keys.
+PY
+  echo 'Inline site settings override packaged Ansible defaults: OK'
+
   # The expansion dry run exercises live-read tasks with a fake API. Never invoke
   # the real kubectl or kubeadm, or install packages on the test host.
   mkdir "${test_root}/bin"
@@ -105,6 +119,7 @@ PY
     tail -80 "${test_root}/expansion.log" >&2; exit 1;
   }
   grep -q 'Prepare and join new worker worker-dc2-01 in dc2' "${test_root}/expansion.log"
+  grep -Fq 'node-role.kubernetes.io/worker' "${test_root}/expansion.log"
   grep -Fq 'placement.airgap.io/workload' "${test_root}/expansion.log"
   grep -q 'stateful' "${test_root}/expansion.log"
   if expansion_check workers_dc2 -e '{"worker_labels":{"topology.kubernetes.io/zone":"dc3"}}' > "${test_root}/expansion.log" 2>&1 ||

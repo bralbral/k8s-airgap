@@ -72,6 +72,11 @@ for path in (ROOT / 'deploy/infrastructure').glob('*/compose.yaml'):
 # The registry must never fall back to an upstream server.
 mirror = (ROOT / 'deploy/ansible/templates/registry-hosts.toml.j2').read_text()
 assert 'server = "{{ endpoint }}"' in mirror and 'override_path = true' in mirror
+for use_http, skip_tls in ((True, False), (True, True), (False, False), (False, True)):
+    rendered = env.from_string(mirror).render(harbor_plain_http=use_http, harbor_skip_tls_verify=skip_tls,
+                                             harbor_registry='harbor.example', registry_mirror={'project': 'k8s'})
+    assert ('skip_verify = true' in rendered) == (not use_http and skip_tls)
+    assert ('http://harbor.example/v2/k8s' in rendered) == use_http
 spec = importlib.util.spec_from_file_location('collect_images', ROOT / '.github/scripts/collect-images.py')
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)

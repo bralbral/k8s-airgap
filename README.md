@@ -168,7 +168,7 @@ cp -n "$ANSIBLE_DIR/inventory/private.example.yml" "$INVENTORY"
 # Edit hosts.yml before doing anything else.
 ```
 
-Keep the inventory next to `inventory/group_vars/`, or copy that directory alongside a separately managed inventory. Put site overrides in your inventory; keep the shipped version pins and chart values paired with the release. These settings matter most:
+Keep the inventory next to `inventory/group_vars/`, or copy that directory alongside a separately managed inventory. Put site overrides in your inventory and use the shipped `ansible.cfg`, which makes inline inventory settings override the packaged defaults. Keep the shipped version pins and chart values paired with the release. These settings matter most:
 
 | Inventory setting | What to set |
 | --- | --- |
@@ -183,7 +183,7 @@ Keep the inventory next to `inventory/group_vars/`, or copy that directory along
 | `thanos_remote_write_url`, `monitoring_storage_class`, `monitoring_wal_size` | Set the reachable Receive URL including `/api/v1/receive`, and the agent WAL volume class/size. To carry auth/TLS references, override `monitoring_remote_write` with a complete Prometheus Operator `remoteWrite` list whose first entry targets that Receive endpoint. Pre-create any referenced Secret in `monitoring`; no S3 keys are needed in Kubernetes. |
 | `metallb_ip_address_pool`, `argocd_publish_loadbalancer`, `argocd_ip` | MetalLB is optional for this workflow. For L2 mode, reserve unused addresses on the node L2 network, outside DHCP. Keep Argo CD as ClusterIP unless a LoadBalancer is required. If enabling it, reserve `argocd_ip` in the pool. By default Argo CD serves TLS. |
 
-The automated preflight checks the inventory and artifact pins. It cannot prove DNS, load-balancer health, firewall rules, or quorum. Test those separately. Three VMs on a single hypervisor are a lab, not infrastructure HA. To tolerate failure of a physical host, place control-plane members and the API load balancer across independent failure domains. The optional local-path storage is node-local and is not HA.
+The automated preflight checks the inventory and artifact pins. It cannot prove DNS, load-balancer health, firewall rules, or quorum. Test those separately. Block public egress at the network boundary, but keep the nodes' internal routing intact. With kube-proxy, locally generated traffic (for example Cilium reaching the Kubernetes API Service) still needs a routable Service CIDR or a default route toward an internal gateway before the Service rules can translate it. Configure a reachable internal DNS resolver on every node; a resolver configuration with no `nameserver` entries prevents kubeadm's default CoreDNS forwarding configuration from starting. Three VMs on a single hypervisor are a lab, not infrastructure HA. To tolerate failure of a physical host, place control-plane members and the API load balancer across independent failure domains. The optional local-path storage is node-local and is not HA.
 
 ## 4. Deploy in stages
 
@@ -251,6 +251,18 @@ Create an Argo CD Project and Application for your **internal** Git endpoint, in
 ## 5. Optional local lab and repository checks
 
 `deploy/infrastructure/vms/config.json` and `create-vms.yml` describe a local libvirt lab. Supply a verified Debian 12 genericcloud amd64 qcow2 separately (it is not shipped). Use `create-vms.yml --check` first. The lab uses NAT, optional Harbor, an APT proxy that **requires internet access**, NTP, HAProxy, MinIO and the external monitoring Compose profile. See `deploy/ansible/inventory/ha.example.yml` for lab settings. For the optional Compose Grafana/PostgreSQL pair set the two passwords and run with `--profile lab-grafana`. Do not use the lab HTTP settings in a private production deployment.
+
+For the offline lab NTP service, load its pinned archive from the bundle, then use the Compose override (the Docker archive restores a synthetic tag rather than the registry digest):
+
+```bash
+ntp_dir="$DATA_DIR/deploy/infrastructure/ntp"
+ntp_ref=$(awk '/^docker\.io\/cturra\/ntp@sha256:/ {print; exit}' \
+  "$DATA_DIR/repositories/registry/images/groups/infrastructure.txt")
+test -n "$ntp_ref"  # Requires include_lab=true.
+docker load -i "$DATA_DIR/repositories/registry/images/archives/$(printf '%s' "$ntp_ref" | tr '/:@' '_').tar"
+BIND_ADDRESS=10.10.0.1 docker compose -f "$ntp_dir/compose.yaml" \
+  -f "$ntp_dir/compose.offline.yaml" up -d --pull never
+```
 
 With `ansible-core`, PyYAML, Jinja2, `yamllint`, `shellcheck`, `zstd` and optionally Docker Compose available:
 

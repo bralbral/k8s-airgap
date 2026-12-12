@@ -69,9 +69,11 @@
         fail_msg: Use a custom DNS-prefixed label key and a Kubernetes label string. Set the standard zone via worker_zone.
       loop: "{{ extra_worker_labels | dict2items }}"
 
-    - name: Assemble the zone and requested labels
+    - name: Assemble the worker role, zone and requested labels
       ansible.builtin.set_fact:
-        add_worker_desired_labels: "{{ {'topology.kubernetes.io/zone': worker_zone} | combine(extra_worker_labels) }}"
+        add_worker_desired_labels: >-
+          {{ {'node-role.kubernetes.io/worker': '', 'topology.kubernetes.io/zone': worker_zone}
+             | combine(extra_worker_labels) }}
 
     - name: Validate individual registration taints
       ansible.builtin.assert:

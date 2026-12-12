@@ -4,4 +4,6 @@ server = "{{ endpoint }}"
 [host."{{ endpoint }}"]
   capabilities = ["pull", "resolve"]
   override_path = true
-  skip_verify = {{ harbor_skip_tls_verify | bool | lower }}
+{% if not (harbor_plain_http | bool) and (harbor_skip_tls_verify | bool) %}
+  skip_verify = true
+{% endif %}

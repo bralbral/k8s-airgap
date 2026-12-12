@@ -82,7 +82,7 @@ ansible-playbook -i "$INVENTORY" "$ANSIBLE_DIR/playbooks/add-workers.yml" \
   -e "data_dir=$DATA_DIR" -e worker_target=workers_dc2
 ```
 
-Repeat for `workers_dc3`. `worker_target` must be a nonempty `workers_<site>` group containing only workers; do not use `--limit` or rerun `install-cluster.yml`. The playbook verifies all candidates before changes, then prepares and joins new nodes in sequence. It requests a fresh 15-minute token on the first control plane for each new worker, joins with any configured taints already in place, applies labels after registration, and attempts to remove the temporary join file and revoke the token even on failure.
+Repeat for `workers_dc3`. `worker_target` must be a nonempty `workers_<site>` group containing only workers; do not use `--limit` or rerun `install-cluster.yml`. The playbook verifies all candidates before changes, then prepares and joins new nodes in sequence. It requests a fresh 15-minute token on the first control plane for each new worker, joins with any configured taints already in place, applies the standard worker-role label, zone and optional custom labels after registration, and attempts to remove the temporary join file and revoke the token even on failure.
 
 The playbook waits for `Ready`, Cilium and, when installed, node-exporter. Verified existing workers are not re-prepared or rejoined. The playbook can add missing labels but stops on conflicting label values or missing requested taints. It does not remove old labels or taints; change those deliberately on the node and update inventory to match.
 

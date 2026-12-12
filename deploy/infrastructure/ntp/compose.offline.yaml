@@ -1,0 +1,7 @@
+---
+# Use with compose.yaml after docker load of the pinned NTP archive from the bundle.
+# Docker archives do not retain the upstream registry manifest digest as a local name.
+services:
+  ntp:
+    image: cturra/ntp:i-was-a-digest
+    pull_policy: never

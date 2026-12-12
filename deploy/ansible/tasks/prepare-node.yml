@@ -150,6 +150,12 @@
     sysctl --system
   changed_when: false
 
+- name: Create the kubelet static manifest directory
+  ansible.builtin.file:
+    path: /etc/kubernetes/manifests
+    state: directory
+    mode: '0755'
+
 - name: Create local persistent-volume path
   ansible.builtin.file:
     path: "{{ local_path }}"
