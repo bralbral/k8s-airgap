@@ -1,0 +1,41 @@
+---
+- name: Check whether the daemon is installed
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - --kubeconfig=/etc/kubernetes/admin.conf
+      - -n
+      - "{{ worker_daemon.namespace }}"
+      - get
+      - daemonset
+      - "{{ worker_daemon.daemonset }}"
+      - --ignore-not-found
+      - -o
+      - name
+  delegate_to: "{{ worker_primary }}"
+  register: worker_daemonset
+  changed_when: false
+  failed_when: worker_daemonset.rc != 0 or (worker_daemon.required and worker_daemonset.stdout | length == 0)
+
+- name: Wait for the selected worker's daemon Pod
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - --kubeconfig=/etc/kubernetes/admin.conf
+      - -n
+      - "{{ worker_daemon.namespace }}"
+      - wait
+      - --for=condition=Ready
+      - pod
+      - -l
+      - "{{ worker_daemon.selector }}"
+      - --field-selector
+      - "spec.nodeName={{ inventory_hostname }}"
+      - --timeout=30s
+  delegate_to: "{{ worker_primary }}"
+  register: worker_daemon_ready
+  until: worker_daemon_ready.rc == 0
+  retries: 10
+  delay: 5
+  changed_when: false
+  when: worker_daemonset.stdout | length > 0

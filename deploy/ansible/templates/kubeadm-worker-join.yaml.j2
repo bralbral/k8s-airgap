@@ -1,0 +1,15 @@
+---
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: JoinConfiguration
+discovery:
+  bootstrapToken:
+    apiServerEndpoint: {{ control_plane_endpoint | to_json }}
+    token: {{ worker_bootstrap_token | to_json }}
+    caCertHashes: [{{ worker_ca_hash | to_json }}]
+nodeRegistration:
+  name: {{ inventory_hostname | to_json }}
+  criSocket: unix:///run/containerd/containerd.sock
+  kubeletExtraArgs:
+    - name: node-ip
+      value: {{ (worker_node_ip | default(ansible_host)) | to_json }}
+  taints: {{ worker_taints | default([]) | to_json }}

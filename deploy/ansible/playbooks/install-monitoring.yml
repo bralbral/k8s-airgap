@@ -10,6 +10,12 @@
           - thanos_remote_write_url is match('^https?://[^\\s/]+/\\S+$')
         fail_msg: Set thanos_remote_write_url to the internal Thanos Receive endpoint (including the path).
 
+    - name: Stage monitoring chart values from this bundle
+      ansible.builtin.copy:
+        src: "{{ data_dir }}/repositories/registry/charts/values/kube-prometheus-stack.yaml"
+        dest: "{{ bundle_root }}/repositories/registry/charts/values/kube-prometheus-stack.yaml"
+        mode: '0644'
+
     - name: Render agent WAL and remote-write settings
       ansible.builtin.template:
         src: ../templates/monitoring-values.yaml.j2

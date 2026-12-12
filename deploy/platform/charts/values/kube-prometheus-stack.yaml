@@ -29,6 +29,9 @@ prometheus-node-exporter:
   fullnameOverride: airgap-node-exporter
 kube-state-metrics:
   fullnameOverride: airgap-kube-state-metrics
+  # Keep the fleet dashboard's label cardinality bounded.
+  metricLabelsAllowlist:
+    - nodes=[topology.kubernetes.io/zone,placement.airgap.io/workload]
 prometheus:
   enabled: true
   agentMode: true

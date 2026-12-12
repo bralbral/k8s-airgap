@@ -1,0 +1,271 @@
+---
+- name: Require Debian 12
+  ansible.builtin.assert:
+    that:
+      - ansible_distribution == 'Debian'
+      - ansible_distribution_major_version == '12'
+      - ansible_architecture == 'x86_64'
+      - node_package_source in ['bundle', 'apt']
+      - ntp_server | length > 0
+    fail_msg: Requires Debian 12 amd64, a valid node_package_source and an internal ntp_server.
+
+- name: Install the private infrastructure CA
+  when: internal_ca_file | length > 0
+  block:
+    - name: Copy a trusted CA in PEM format
+      ansible.builtin.copy:
+        src: "{{ internal_ca_file }}"
+        dest: /usr/local/share/ca-certificates/k8s-airgap.crt
+        mode: '0644'
+      register: internal_ca
+    - name: Refresh the Debian certificate store
+      ansible.builtin.command: update-ca-certificates
+      when: internal_ca.changed
+      changed_when: true
+
+- name: Optionally configure private Debian APT sources
+  ansible.builtin.import_tasks: ../tasks/configure-apt.yml
+  tags: [apt]
+  when: (apt_manage_sources | bool) or (apt_proxy_enabled | default(false) | bool)
+
+- name: Install prerequisites from the already configured private APT sources
+  ansible.builtin.apt:
+    name: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../../../config/packages.txt').splitlines() | reject('match', '^\\s*(#|$)') | list }}"
+    update_cache: true
+    install_recommends: false
+  when: node_package_source == 'apt'
+
+- name: Create directories for the transferred bundle
+  ansible.builtin.file:
+    path: "{{ bundle_root }}/{{ item }}"
+    state: directory
+    mode: '0755'
+  loop: [tools, debs, apt-lists/partial]
+
+- name: Copy the Debian package archive from the controller
+  ansible.builtin.copy:
+    src: "{{ data_dir }}/packages/debian12-amd64.tar.gz"
+    dest: "{{ bundle_root }}/debian12-amd64.tar.gz"
+    mode: '0644'
+  register: deb_archive
+  when: node_package_source == 'bundle'
+
+- name: Copy node binaries from the controller before installing anything
+  ansible.builtin.copy:
+    src: "{{ data_dir }}/tools/{{ item }}"
+    dest: "{{ bundle_root }}/tools/{{ item }}"
+    mode: '0755'
+  loop: [kubeadm, kubelet, kubectl, crictl, runc, containerd.tar.gz, cni-plugins.tgz]
+
+- name: Remove packages from a previously transferred release
+  ansible.builtin.file:
+    path: "{{ bundle_root }}/debs"
+    state: absent
+  when: node_package_source == 'bundle' and deb_archive.changed
+
+- name: Create the unpack directory
+  ansible.builtin.file:
+    path: "{{ bundle_root }}/debs"
+    state: directory
+    mode: '0755'
+  when: node_package_source == 'bundle'
+
+- name: Unpack Debian packages on the node
+  ansible.builtin.unarchive:
+    remote_src: true
+    src: "{{ bundle_root }}/debian12-amd64.tar.gz"
+    dest: "{{ bundle_root }}/debs"
+  when: node_package_source == 'bundle'
+
+- name: Install Debian packages strictly from the transferred files
+  ansible.builtin.shell: |
+    set -eu
+    offline_apt() {
+      apt-get -y --no-download --no-install-recommends \
+        -o Dir::Etc::sourcelist= \
+        -o Dir::Etc::sourceparts= \
+        -o Dir::Cache::archives={{ (bundle_root ~ '/debs') | quote }} \
+        -o Dir::State::lists={{ (bundle_root ~ '/apt-lists') | quote }} \
+        "$@" install "{{ bundle_root }}/debs/"*.deb
+    }
+    # Chrony replaces the default Debian time daemon in the same transaction.
+    # Reject any other removal before making changes.
+    plan=$(offline_apt --simulate)
+    unexpected=$(printf '%s\n' "$plan" | awk '$1 == "Remv" && $2 != "systemd-timesyncd" {print $2}')
+    if [ -n "$unexpected" ]; then
+      printf 'Refusing unexpected package removals: %s\n' "$unexpected" >&2
+      exit 1
+    fi
+    offline_apt
+  args:
+    chdir: "{{ bundle_root }}/debs"
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+    LC_ALL: C
+  register: deb_install
+  when: node_package_source == 'bundle'
+  changed_when: "'0 upgraded, 0 newly installed, 0 to remove' not in deb_install.stdout"
+
+- name: Configure an internal NTP source
+  ansible.builtin.copy:
+    dest: /etc/chrony/chrony.conf
+    mode: '0644'
+    content: |
+      server {{ ntp_server }} iburst
+      driftfile /var/lib/chrony/chrony.drift
+      makestep 1.0 3
+      rtcsync
+  notify: Restart chrony
+
+- name: Set the static inventory hostname
+  ansible.builtin.hostname:
+    name: "{{ inventory_hostname }}"
+
+- name: Disable swap immediately
+  ansible.builtin.command: swapoff -a
+  changed_when: false
+
+- name: Disable swap in fstab
+  ansible.builtin.replace:
+    path: /etc/fstab
+    regexp: '^(?!#)(.*\s+swap\s+.*)$'
+    replace: '# \1'
+
+- name: Load Kubernetes kernel modules at boot
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/k8s.conf
+    mode: '0644'
+    content: "overlay\nbr_netfilter\n"
+
+- name: Configure Kubernetes sysctls
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/99-kubernetes-cri.conf
+    mode: '0644'
+    content: "net.bridge.bridge-nf-call-iptables = 1\nnet.bridge.bridge-nf-call-ip6tables = 1\nnet.ipv4.ip_forward = 1\n"
+
+- name: Apply kernel modules and sysctls
+  ansible.builtin.shell: |
+    modprobe overlay
+    modprobe br_netfilter
+    sysctl --system
+  changed_when: false
+
+- name: Create local persistent-volume path
+  ansible.builtin.file:
+    path: "{{ local_path }}"
+    state: directory
+    mode: '0770'
+
+- name: Create crictl configuration
+  ansible.builtin.copy:
+    dest: /etc/crictl.yaml
+    mode: '0644'
+    content: |
+      runtime-endpoint: unix:///run/containerd/containerd.sock
+      image-endpoint: unix:///run/containerd/containerd.sock
+
+- name: Install Kubernetes command binaries
+  ansible.builtin.copy:
+    remote_src: true
+    src: "{{ bundle_root }}/tools/{{ item }}"
+    dest: "/usr/local/bin/{{ item }}"
+    mode: '0755'
+  loop: [kubeadm, kubelet, kubectl, crictl]
+
+- name: Install containerd binaries
+  ansible.builtin.unarchive:
+    remote_src: true
+    src: "{{ bundle_root }}/tools/containerd.tar.gz"
+    dest: /usr/local
+
+- name: Install runc and CNI plugins
+  block:
+    - ansible.builtin.file:
+        path: /opt/cni/bin
+        state: directory
+        mode: '0755'
+    - ansible.builtin.copy:
+        remote_src: true
+        src: "{{ bundle_root }}/tools/runc"
+        dest: /usr/local/sbin/runc
+        mode: '0755'
+    - ansible.builtin.unarchive:
+        remote_src: true
+        src: "{{ bundle_root }}/tools/cni-plugins.tgz"
+        dest: /opt/cni/bin
+
+- name: Install containerd and kubelet service units
+  block:
+    - ansible.builtin.file:
+        path: /usr/local/lib/systemd/system
+        state: directory
+        mode: '0755'
+    - ansible.builtin.copy:
+        dest: /usr/local/lib/systemd/system/containerd.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=containerd container runtime
+          Documentation=https://containerd.io
+          After=network.target local-fs.target
+          [Service]
+          ExecStartPre=-/sbin/modprobe overlay
+          ExecStart=/usr/local/bin/containerd
+          Delegate=yes
+          KillMode=process
+          Restart=always
+          RestartSec=5
+          LimitNOFILE=infinity
+          [Install]
+          WantedBy=multi-user.target
+    - ansible.builtin.template:
+        src: ../templates/kubelet.service.j2
+        dest: /usr/local/lib/systemd/system/kubelet.service
+        mode: '0644'
+    - ansible.builtin.systemd_service:
+        daemon_reload: true
+
+- name: Create containerd configuration directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - /etc/containerd
+    - /etc/containerd/certs.d
+
+- name: Create containerd registry mirror directories
+  ansible.builtin.file:
+    path: "/etc/containerd/certs.d/{{ registry_mirror.upstream }}"
+    state: directory
+    mode: '0755'
+  loop: "{{ containerd_registry_mirrors }}"
+  loop_control:
+    loop_var: registry_mirror
+
+- name: Configure containerd registry mirrors
+  ansible.builtin.template:
+    src: ../templates/registry-hosts.toml.j2
+    dest: "/etc/containerd/certs.d/{{ registry_mirror.upstream }}/hosts.toml"
+    mode: '0644'
+  loop: "{{ containerd_registry_mirrors }}"
+  loop_control:
+    loop_var: registry_mirror
+  notify: Restart containerd
+
+- name: Configure containerd
+  ansible.builtin.template:
+    src: ../templates/config.toml.j2
+    dest: "{{ containerd_config }}"
+    mode: '0644'
+  notify: Restart containerd
+
+- name: Apply runtime configuration before kubeadm
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable containerd and kubelet
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop: [containerd, kubelet]

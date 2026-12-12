@@ -1,0 +1,625 @@
+{
+  "uid": "airgap-node-fleet",
+  "title": "Air-gap Kubernetes / Node fleet",
+  "tags": [
+    "kubernetes",
+    "airgap",
+    "nodes"
+  ],
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "graphTooltip": 1,
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "refresh": "30s",
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Metrics source",
+        "type": "datasource",
+        "query": "prometheus",
+        "refresh": 1,
+        "current": {
+          "text": "Thanos",
+          "value": "thanos",
+          "selected": true
+        }
+      },
+      {
+        "name": "cluster",
+        "label": "Cluster",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values(kube_node_info, cluster)",
+        "query": {
+          "query": "label_values(kube_node_info, cluster)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 1,
+        "sort": 1,
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "current": {
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ],
+          "selected": true
+        }
+      },
+      {
+        "name": "node",
+        "label": "Node",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values(kube_node_info{cluster=~\"${cluster:regex}\"}, node)",
+        "query": {
+          "query": "label_values(kube_node_info{cluster=~\"${cluster:regex}\"}, node)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 1,
+        "sort": 1,
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "current": {
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ],
+          "selected": true
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Nodes",
+      "description": "",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(count(max by (cluster,node,internal_ip,kubelet_version,container_runtime_version,os_image,kernel_version) (kube_node_info{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}))) or vector(0)",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        },
+        "graphMode": "none",
+        "colorMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "gray",
+                "value": null
+              },
+              {
+                "color": "blue",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 2,
+      "title": "Ready",
+      "description": "",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 6,
+        "y": 0,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(count(max by (cluster,node,status) (kube_node_status_condition{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",status=\"true\",condition=\"Ready\"} == 1))) or vector(0)",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        },
+        "graphMode": "none",
+        "colorMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "gray",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 3,
+      "title": "Not ready / unknown",
+      "description": "",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(count(max by (cluster,node,status) (kube_node_status_condition{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",status!=\"true\",condition=\"Ready\"} == 1))) or vector(0)",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        },
+        "graphMode": "none",
+        "colorMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 4,
+      "title": "Cordoned",
+      "description": "",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 18,
+        "y": 0,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(count(max by (cluster,node) (kube_node_spec_unschedulable{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"} == 1))) or vector(0)",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        },
+        "graphMode": "none",
+        "colorMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "title": "Node inventory and readiness",
+      "description": "Blank zone or workload class means the Kubernetes label is unset or kube-state-metrics has not been upgraded with the fleet label allowlist.",
+      "type": "table",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 4,
+        "w": 24,
+        "h": 10
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(((max by (cluster,node,internal_ip,kubelet_version,container_runtime_version,os_image,kernel_version) (kube_node_info{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})) * on (cluster,node) group_left (label_topology_kubernetes_io_zone,label_placement_airgap_io_workload) (max by (cluster,node,label_topology_kubernetes_io_zone,label_placement_airgap_io_workload) (kube_node_labels{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}))) or on (cluster,node) (max by (cluster,node,internal_ip,kubelet_version,container_runtime_version,os_image,kernel_version) (kube_node_info{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"}))) * on (cluster,node) group_left (status) (max by (cluster,node,status) (kube_node_status_condition{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",condition=\"Ready\"} == 1))",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "Node",
+            "desc": false
+          }
+        ]
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": true
+          }
+        },
+        "overrides": []
+      },
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Value": true,
+              "__name__": true
+            },
+            "indexByName": {
+              "cluster": 0,
+              "node": 1,
+              "label_topology_kubernetes_io_zone": 2,
+              "label_placement_airgap_io_workload": 3,
+              "status": 4,
+              "internal_ip": 5,
+              "kubelet_version": 6,
+              "container_runtime_version": 7,
+              "os_image": 8,
+              "kernel_version": 9
+            },
+            "renameByName": {
+              "cluster": "Cluster",
+              "node": "Node",
+              "label_topology_kubernetes_io_zone": "Zone",
+              "label_placement_airgap_io_workload": "Workload class",
+              "status": "Ready",
+              "internal_ip": "Internal IP",
+              "kubelet_version": "Kubelet",
+              "container_runtime_version": "Container runtime",
+              "os_image": "OS",
+              "kernel_version": "Kernel"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Node taints",
+      "description": "One row per taint. No rows means no taints were reported for the selection.",
+      "type": "table",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 14,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (cluster,node,key,value,effect) (kube_node_spec_taint{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\"})",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "Node",
+            "desc": false
+          }
+        ]
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": true
+          }
+        },
+        "overrides": []
+      },
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Value": true,
+              "__name__": true
+            },
+            "indexByName": {
+              "cluster": 0,
+              "node": 1,
+              "key": 2,
+              "value": 3,
+              "effect": 4
+            },
+            "renameByName": {
+              "cluster": "Cluster",
+              "node": "Node",
+              "key": "Taint key",
+              "value": "Value",
+              "effect": "Effect"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Active warning conditions",
+      "description": "Active non-Ready conditions, for example disk, memory or PID pressure. Empty is expected on healthy nodes.",
+      "type": "table",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 22,
+        "w": 24,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (cluster,node,condition,status) (kube_node_status_condition{cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",condition!=\"Ready\",status=~\"true|unknown\"} == 1)",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "Node",
+            "desc": false
+          }
+        ]
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": true
+          }
+        },
+        "overrides": []
+      },
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Value": true,
+              "__name__": true
+            },
+            "indexByName": {
+              "cluster": 0,
+              "node": 1,
+              "condition": 2,
+              "status": 3
+            },
+            "renameByName": {
+              "cluster": "Cluster",
+              "node": "Node",
+              "condition": "Condition",
+              "status": "Status"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Host CPU used",
+      "description": "Node exporter metrics; kubeadm uses the inventory name as the Linux hostname.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 29,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(100 * (1 - avg by (cluster,instance) (rate(node_cpu_seconds_total{cluster=~\"${cluster:regex}\",mode=\"idle\"}[$__rate_interval])))) * on (cluster,instance) group_left (nodename) (max by (cluster,instance,nodename) (node_uname_info{cluster=~\"${cluster:regex}\",nodename=~\"${node:regex}\"}))",
+          "instant": false,
+          "range": true,
+          "legendFormat": "{{cluster}} / {{nodename}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 9,
+      "title": "Host memory used",
+      "description": "Node exporter metrics; kubeadm uses the inventory name as the Linux hostname.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 29,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(100 * (1 - max by (cluster,instance) (node_memory_MemAvailable_bytes{cluster=~\"${cluster:regex}\"}) / max by (cluster,instance) (node_memory_MemTotal_bytes{cluster=~\"${cluster:regex}\"}))) * on (cluster,instance) group_left (nodename) (max by (cluster,instance,nodename) (node_uname_info{cluster=~\"${cluster:regex}\",nodename=~\"${node:regex}\"}))",
+          "instant": false,
+          "range": true,
+          "legendFormat": "{{cluster}} / {{nodename}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100
+        },
+        "overrides": []
+      }
+    }
+  ]
+}

@@ -49,24 +49,33 @@ Run **Build offline bundle** (`.github/workflows/build-bundle.yml`) manually on 
 | `infrastructure.tar.zst` | Compose configurations; offline Harbor installer only when `include_lab` is enabled |
 | `SHA256SUMS`, `bundle-manifest.yaml`, `unpack-release.sh` | Release transfer checksums, source commit and unpacker |
 
-On the internet-connected side, download **all** assets from one tag, including the manifest and unpacker:
+This guide uses `/srv/airgap` as a fixed base directory so the commands work from any working directory. `/srv` is a Linux convention for host-managed service data, **not** a GitHub or Ansible requirement. If you already unpacked the release elsewhere, you can keep it there and substitute your path consistently.
+
+| Path | Purpose |
+| --- | --- |
+| `/srv/airgap/release/` | Original GitHub Release downloads (`.tar.zst`, `SHA256SUMS`, unpacker) |
+| `/srv/airgap/data/` | Unpacked bundle (`tools/`, `deploy/`, package archives) |
+| `/srv/airgap/.venv/` | Ansible controller's Python environment |
+
+On the internet-connected machine, download **all** assets from one tag, including the manifest and unpacker. `gh` writes to `release/`, not `data/`:
 
 ```bash
+sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0750 /srv/airgap
 tag='<exact release tag, e.g. airgap-v1.36.8-build.12.1>'
-gh release download "$tag" --repo bralbral/k8s-airgap --dir release
-(cd release && sha256sum --check SHA256SUMS)
+gh release download "$tag" --repo bralbral/k8s-airgap --dir /srv/airgap/release
+(cd /srv/airgap/release && sha256sum --check SHA256SUMS)
 ```
 
 Transfer the assets together through your approved channel. Check sums against a trusted copy of the published manifest; checksums alone do not authenticate whoever supplied the manifest. Kubernetes and Helm binaries are checked against upstream SHA256 files at build time. The other GitHub-hosted binary release assets and the monitoring chart are checked against their GitHub Release asset digests. See `config/versions.env` for pins.
 
 ## 2. Import into the private network
 
-On a Linux amd64 import machine or on the Ansible controller, with `bash`, `tar`, `zstd` and `sha256sum` installed:
+On the Linux amd64 import machine or Ansible controller, create `/srv/airgap` for your own account as shown above and transfer the downloaded assets into `/srv/airgap/release/`. With `bash`, `tar`, `zstd` and `sha256sum` installed:
 
 ```bash
-(cd release && sha256sum --check SHA256SUMS)
-bash release/unpack-release.sh release data
-DATA_DIR="$(realpath data)"
+(cd /srv/airgap/release && sha256sum --check SHA256SUMS)
+DATA_DIR=/srv/airgap/data
+bash /srv/airgap/release/unpack-release.sh /srv/airgap/release "$DATA_DIR"
 bash "$DATA_DIR/deploy/scripts/verify-bundle.sh" "$DATA_DIR"
 ```
 
@@ -76,16 +85,25 @@ Use a fresh output directory for each release. Use the playbooks included in tha
 
 Create Harbor projects `docker`, `ghcr`, `quay`, `k8s` and `charts`. The first four project names match the mappings in `config/registries.yaml` and Ansible `containerd_registry_mirrors`; keep both mappings in sync if you customize them. Project contents should be reachable only from the intended network. The default bootstrap assumes anonymous **pull** access from the nodes to the mirrored image and chart projects; the importer needs **push** access. Merely putting credentials into an application's `imagePullSecrets` does not authenticate kubeadm static Pods. If your Harbor policy forbids anonymous pulls, arrange node-level bootstrap authentication before using this flow; it is not configured by these playbooks.
 
-Authenticate with your approved registry tooling; for example:
+If you already unpacked the release, start here; you do not need to unpack it again. `DATA_DIR` is the absolute path to the unpacked directory containing `tools/` and `deploy/`, not the directory containing the downloaded `.tar.zst` assets. Set it again if you opened a new shell. Set your Harbor address and import username before running the block. Change `DATA_DIR` only if you used a different unpack location:
 
 ```bash
-HARBOR=harbor.example.internal
-export HARBOR_IMPORT_USER='<import identity>'
-# Supply the token through the approved secret mechanism, not as a command argument.
+DATA_DIR=/srv/airgap/data
+HARBOR=harbor.example.internal  # host[:port], without https://
+HARBOR_IMPORT_USER='<import identity>'
+
+bash "$DATA_DIR/deploy/scripts/verify-bundle.sh" "$DATA_DIR"
+# Continue only if verification succeeds. Use your approved secret mechanism,
+# or enter the token at a hidden Bash prompt (not as a command argument).
+if [[ -z ${HARBOR_IMPORT_TOKEN:-} ]]; then
+  read -r -s -p 'Harbor import token: ' HARBOR_IMPORT_TOKEN
+  printf '\n'
+fi
 printf '%s' "$HARBOR_IMPORT_TOKEN" | "$DATA_DIR/tools/crane" auth login "$HARBOR" \
   --username "$HARBOR_IMPORT_USER" --password-stdin
 printf '%s' "$HARBOR_IMPORT_TOKEN" | "$DATA_DIR/tools/helm" registry login "$HARBOR" \
   --username "$HARBOR_IMPORT_USER" --password-stdin
+unset HARBOR_IMPORT_TOKEN
 bash "$DATA_DIR/deploy/scripts/import-images.sh" --registry "$HARBOR" "$DATA_DIR"
 bash "$DATA_DIR/deploy/scripts/import-charts.sh" --registry "$HARBOR" --project charts "$DATA_DIR"
 ```
@@ -97,11 +115,13 @@ Use a trusted internal HTTPS certificate. The scripts' HTTP/insecure flags are f
 To stage and retrieve **all** assets through Harbor, store the original, verified release files as a generic OCI artifact in a separate project (for example `bundles`). Use ORAS from your approved internal tooling on both sides of this hop. This is separate from importing runnable images and charts so Kubernetes never has to extract binaries from an OCI artifact.
 
 ```bash
-# On the import machine, after verifying release/SHA256SUMS:
+# On the import machine, after verifying /srv/airgap/release/SHA256SUMS:
 # Authenticate ORAS to Harbor first using your approved secret mechanism.
+HARBOR=harbor.example.internal
+tag='<exact release tag, e.g. airgap-v1.36.8-build.12.1>'
 ref="$HARBOR/bundles/k8s-airgap:$tag"
 (
-  cd release
+  cd /srv/airgap/release
   oras push --artifact-type application/vnd.k8s-airgap.release.v1 "$ref" \
     SHA256SUMS bundle-manifest.yaml unpack-release.sh ./*.tar.zst
 )
@@ -110,9 +130,10 @@ ref="$HARBOR/bundles/k8s-airgap:$tag"
 Record the manifest digest printed by ORAS. To hydrate an Ansible controller that did not receive the files directly:
 
 ```bash
-oras pull "$HARBOR/bundles/k8s-airgap@sha256:<recorded-digest>" --output release
-(cd release && sha256sum --check SHA256SUMS)
-bash release/unpack-release.sh release data
+HARBOR=harbor.example.internal
+oras pull "$HARBOR/bundles/k8s-airgap@sha256:<recorded-digest>" --output /srv/airgap/release
+(cd /srv/airgap/release && sha256sum --check SHA256SUMS)
+bash /srv/airgap/release/unpack-release.sh /srv/airgap/release /srv/airgap/data
 ```
 
 Do not mix assets from different releases. Check the registry quota before uploading both the archive and the unpacked images. ORAS is not needed when the controller receives the files directly.
@@ -127,19 +148,19 @@ Do not mix assets from different releases. Check the registry quota before uploa
 Install Ansible on the controller:
 
 ```bash
-python3 -m venv .venv
-.venv/bin/pip install --index-url https://pypi.example.internal/simple 'ansible-core>=2.18,<2.20'
-source .venv/bin/activate
+python3 -m venv /srv/airgap/.venv
+/srv/airgap/.venv/bin/pip install --index-url https://pypi.example.internal/simple 'ansible-core>=2.18,<2.20'
+source /srv/airgap/.venv/bin/activate
 ```
 
 Use local pip configuration and a trusted CA for authentication and TLS. The GitHub workflow does not contact or provision your private APT or Python servers.
 
 ## 3. Configure Ansible and HA
 
-From the working directory that contains `data/`:
+On the Ansible controller, from any working directory:
 
 ```bash
-DATA_DIR="$(realpath data)"
+DATA_DIR=/srv/airgap/data
 ANSIBLE_DIR="$DATA_DIR/deploy/ansible"
 export ANSIBLE_CONFIG="$ANSIBLE_DIR/ansible.cfg"
 INVENTORY="$ANSIBLE_DIR/inventory/hosts.yml"
@@ -165,6 +186,8 @@ Keep the inventory next to `inventory/group_vars/`, or copy that directory along
 The automated preflight checks the inventory and artifact pins. It cannot prove DNS, load-balancer health, firewall rules, or quorum. Test those separately. Three VMs on a single hypervisor are a lab, not infrastructure HA. To tolerate failure of a physical host, place control-plane members and the API load balancer across independent failure domains. The optional local-path storage is node-local and is not HA.
 
 ## 4. Deploy in stages
+
+For three control planes in one site and later workers in other data centers, see the [site expansion runbook](docs/site-expansion.md). Use `add-workers.yml` with an explicit `worker_target=workers_<site>` rather than running the cluster bootstrap again.
 
 Check SSH and the release first:
 
@@ -212,6 +235,8 @@ docker compose up -d --pull never receive store compact query
 Allow Pods to reach Receive and Grafana to reach Query; for HTTPS URLs terminate TLS at your private gateway or use an existing secured Thanos deployment. The optional Compose example itself serves HTTP. For a custom TLS/auth gateway, use kube-prometheus-stack remote-write settings and Secret references. The agent's PVC buffers remote write outages; it is not long-term storage. With the example two-hour Receive block duration, S3 upload is **not immediate**.
 
 After deployment, check `kubectl -n monitoring get prometheusagents,pods,pvc`, then test Grafana (or Query's UI) with `up{cluster="private-k8s"}` and `count(kube_node_info{cluster="private-k8s"})`. Confirm that the bucket receives blocks after the first block interval and that Query can read history through Store Gateway. Agent mode does not evaluate recording/alerting rules; use Grafana alerting or a separate rules service if needed.
+
+**Grafana node fleet dashboard.** Import [`nodes.json`](deploy/infrastructure/monitoring/dashboards/nodes.json) using **Dashboards → New → Import** in your external Grafana. In the dashboard, select your **Thanos Query** Prometheus data source, then a cluster or specific nodes. It shows node inventory (zone, optional workload class, IP, versions), readiness, cordoned-node count, taints, warning conditions, and host CPU/memory. If you already installed monitoring from an earlier bundle, run `install-monitoring.yml` from the updated bundle to export the zone and `placement.airgap.io/workload` labels via kube-state-metrics. Only those two node labels are explicitly allowlisted. Values update on the scrape/remote-write cycle; use `kubectl get nodes` for the immediate API state.
 
 ### Argo CD: hand off to internal Git
 

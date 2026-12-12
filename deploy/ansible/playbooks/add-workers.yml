@@ -1,0 +1,280 @@
+---
+# Existing-cluster expansion only. An explicit inventory subgroup selects the nodes.
+- ansible.builtin.import_playbook: verify-data.yml
+
+- name: Select an explicit worker subgroup on the controller
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    ansible_become: false
+    selected_workers: "{{ groups.get(worker_target | default(''), []) }}"
+  tasks:
+    - name: Require a nonempty subgroup containing only workers
+      ansible.builtin.assert:
+        that:
+          - worker_target | default('') is match('^workers_[A-Za-z0-9_]+$')
+          - selected_workers | length > 0
+          - selected_workers | difference(groups['workers']) | length == 0
+          - selected_workers | intersect(groups['control_plane']) | length == 0
+          - groups.get('airgap_worker_candidates', []) | length == 0
+        fail_msg: Set worker_target to a nonempty workers_<site> inventory group containing only workers. Do not define airgap_worker_candidates.
+
+    - name: Record the validated workers for this execution
+      ansible.builtin.set_fact:
+        airgap_approved_expansion_workers: "{{ selected_workers }}"
+
+    - name: Select workers for this execution
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: airgap_worker_candidates
+      loop: "{{ selected_workers }}"
+      changed_when: false
+
+- name: Validate every candidate before preparing any worker
+  hosts: airgap_worker_candidates
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    worker_primary: "{{ groups['control_plane'][0] }}"
+    expected_worker_ip: "{{ worker_node_ip | default(ansible_host) }}"
+    desired_worker_taints: "{{ worker_taints | default([]) }}"
+    extra_worker_labels: "{{ worker_labels | default({}) }}"
+  tasks:
+    - name: Require controller approval for this candidate
+      ansible.builtin.assert:
+        that: inventory_hostname in (hostvars['localhost'].airgap_approved_expansion_workers | default([]))
+        fail_msg: The controller did not approve this candidate. Run the playbook without --limit and specify worker_target.
+
+    - name: Validate placement policy and node IP
+      ansible.builtin.assert:
+        that:
+          - worker_zone | default('') is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$')
+          - extra_worker_labels is mapping
+          - expected_worker_ip is match('^([0-9]{1,3}\\.){3}[0-9]{1,3}$')
+          - desired_worker_taints is sequence and desired_worker_taints is not string and desired_worker_taints is not mapping
+        fail_msg: Set worker_zone and, optionally, worker_node_ip, a worker_labels map and a worker_taints list.
+
+    - name: Validate custom Kubernetes label keys and values
+      ansible.builtin.assert:
+        that:
+          - item.key is string
+          - item.key is match('^([a-z0-9]([a-z0-9-]*[a-z0-9])?[.])+[a-z0-9]([a-z0-9-]*[a-z0-9])?/[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$')
+          - item.key.split('/')[0] | length <= 253
+          - item.key is not search('(^|[.])(kubernetes[.]io|k8s[.]io)/')
+          - item.value is string
+          - item.value is match('^([A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$')
+        fail_msg: Use a custom DNS-prefixed label key and a Kubernetes label string. Set the standard zone via worker_zone.
+      loop: "{{ extra_worker_labels | dict2items }}"
+
+    - name: Assemble the zone and requested labels
+      ansible.builtin.set_fact:
+        add_worker_desired_labels: "{{ {'topology.kubernetes.io/zone': worker_zone} | combine(extra_worker_labels) }}"
+
+    - name: Validate individual registration taints
+      ansible.builtin.assert:
+        that:
+          - item is mapping
+          - item.key is defined and item.key | length > 0
+          - item.value is defined and item.value is string
+          - item.effect == 'NoSchedule'
+        fail_msg: Each worker_taints entry must supply key, string value and effect NoSchedule.
+      loop: "{{ desired_worker_taints }}"
+
+    - name: Check that Cilium was installed on the existing cluster
+      ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system get daemonset cilium -o name
+      delegate_to: "{{ worker_primary }}"
+      run_once: true
+      changed_when: false
+      check_mode: false
+
+    - name: Check for a local kubelet configuration
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: worker_kubelet_config
+
+    - name: Look up the selected node in the existing cluster
+      ansible.builtin.command:
+        argv: [kubectl, --kubeconfig=/etc/kubernetes/admin.conf, get, node, "{{ inventory_hostname }}", --ignore-not-found, -o, json]
+      delegate_to: "{{ worker_primary }}"
+      register: worker_api_node
+      changed_when: false
+      check_mode: false
+
+    - name: Refuse to adopt or reset inconsistent node state
+      ansible.builtin.assert:
+        that: worker_kubelet_config.stat.exists == (worker_api_node.stdout | length > 0)
+        fail_msg: Node and kubelet.conf do not agree. Investigate the stale Node object or partial join before retrying. No reset was attempted.
+
+    - name: Save candidate state for the join play
+      ansible.builtin.set_fact:
+        worker_already_joined: "{{ worker_kubelet_config.stat.exists }}"
+        worker_existing_node: "{{ worker_api_node.stdout | default('{}', true) | from_json }}"
+
+    - name: Verify the identity and placement of an existing worker
+      when: worker_already_joined
+      block:
+        - name: Authenticate to this API using the worker's kubelet credentials
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --kubeconfig=/etc/kubernetes/kubelet.conf
+              - "--server=https://{{ control_plane_endpoint }}"
+              - auth
+              - whoami
+              - '-o=jsonpath={.status.userInfo.username}'
+          register: worker_identity
+          changed_when: false
+          check_mode: false
+
+        - name: Require the registered node identity and IP to match inventory
+          ansible.builtin.assert:
+            that:
+              - worker_identity.stdout == ('system:node:' ~ inventory_hostname)
+              - expected_worker_ip in (worker_existing_node.status.addresses | selectattr('type', 'equalto', 'InternalIP') | map(attribute='address') | list)
+            fail_msg: The registered worker does not match the requested identity or IP.
+
+        - name: Prevent a repeat run from replacing an existing label value
+          ansible.builtin.assert:
+            that: (worker_existing_node.metadata.labels | default({})).get(item.key, item.value) == item.value
+            fail_msg: An existing label conflicts with inventory. Change placement explicitly before retrying.
+          loop: "{{ add_worker_desired_labels | dict2items }}"
+
+        - name: Verify required taints are already present on existing workers
+          ansible.builtin.assert:
+            that: item in (worker_existing_node.spec.taints | default([]))
+            fail_msg: An existing worker lacks a requested taint. Apply the scheduling change explicitly before retrying.
+          loop: "{{ desired_worker_taints }}"
+
+- name: Prepare and join workers one at a time
+  hosts: airgap_worker_candidates
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  vars:
+    worker_primary: "{{ groups['control_plane'][0] }}"
+  tasks:
+    - name: Report the expansion plan in check mode
+      ansible.builtin.debug:
+        msg: "{{ 'Verify existing worker' if worker_already_joined else 'Prepare and join new worker' }} {{ inventory_hostname }} in {{ worker_zone }}; labels={{ add_worker_desired_labels | to_json }}"
+      when: ansible_check_mode
+
+    - name: Prepare a new worker before requesting credentials
+      when: not ansible_check_mode and not worker_already_joined
+      block:
+        - name: Gather facts on the new worker
+          ansible.builtin.setup:
+        - ansible.builtin.import_tasks: ../tasks/prepare-node.yml
+
+    - name: Join a new worker with short-lived bootstrap credentials
+      when: not ansible_check_mode and not worker_already_joined
+      block:
+        - name: Generate a short-lived token and discovery CA pin on the existing control plane
+          ansible.builtin.command: kubeadm token create --ttl 15m --print-join-command
+          delegate_to: "{{ worker_primary }}"
+          register: worker_bootstrap
+          no_log: true
+
+        - name: Extract the token and discovery CA pin
+          ansible.builtin.set_fact:
+            worker_bootstrap_token: "{{ worker_bootstrap.stdout | regex_search('[a-z0-9]{6}\\.[a-z0-9]{16}') | default('', true) }}"
+            worker_ca_hash: "{{ worker_bootstrap.stdout | regex_search('sha256:[a-f0-9]{64}') | default('', true) }}"
+          no_log: true
+
+        - name: Require a token and CA pin before joining
+          ansible.builtin.assert:
+            that:
+              - worker_bootstrap_token | length == 23
+              - worker_ca_hash | length == 71
+            fail_msg: kubeadm did not return a usable token and CA pin.
+          no_log: true
+
+        - name: Allocate a root-only temporary join file
+          ansible.builtin.tempfile:
+            state: file
+            prefix: kubeadm-worker-join-
+          register: worker_join_file
+
+        - name: Write a join configuration with registration taints
+          ansible.builtin.template:
+            src: ../templates/kubeadm-worker-join.yaml.j2
+            dest: "{{ worker_join_file.path }}"
+            mode: '0600'
+          diff: false
+          no_log: true
+
+        - name: Join the existing cluster as a worker
+          ansible.builtin.command:
+            argv: [kubeadm, join, --config, "{{ worker_join_file.path }}"]
+          no_log: true
+
+      always:
+        - name: Delete the temporary join file
+          ansible.builtin.file:
+            path: "{{ worker_join_file.path }}"
+            state: absent
+          when: worker_join_file.path is defined
+          register: worker_join_cleanup
+          failed_when: false
+
+        - name: Revoke the worker bootstrap token even if join failed
+          ansible.builtin.command:
+            argv: [kubeadm, token, delete, "{{ worker_bootstrap_token.split('.')[0] }}"]
+          delegate_to: "{{ worker_primary }}"
+          when: worker_bootstrap_token | default('') | length == 23
+          register: worker_token_cleanup
+          failed_when: false
+          no_log: true
+
+        - name: Report a cleanup error without exposing credentials
+          ansible.builtin.assert:
+            that:
+              - worker_join_cleanup is skipped or worker_join_cleanup.state | default('') == 'absent'
+              - worker_token_cleanup is skipped or worker_token_cleanup.rc | default(1) == 0
+            fail_msg: Could not remove a worker join credential. Check the temporary file and bootstrap tokens; a generated token expires after 15 minutes.
+
+    - name: Apply inventory labels and confirm the worker is usable
+      when: not ansible_check_mode
+      block:
+        - name: Wait for node registration
+          ansible.builtin.command:
+            argv: [kubectl, --kubeconfig=/etc/kubernetes/admin.conf, wait, --for=create, "node/{{ inventory_hostname }}", --timeout=2m]
+          delegate_to: "{{ worker_primary }}"
+          changed_when: false
+
+        - name: Apply missing inventory labels without overwriting existing values
+          ansible.builtin.command:
+            argv: >-
+              {{ ['kubectl', '--kubeconfig=/etc/kubernetes/admin.conf', 'label', 'node', inventory_hostname] +
+                 (add_worker_desired_labels | dictsort | map('join', '=') | list) }}
+          delegate_to: "{{ worker_primary }}"
+          register: worker_label_result
+          changed_when: "'not labeled' not in worker_label_result.stdout"
+          when: >-
+            not worker_already_joined or
+            (add_worker_desired_labels.keys() | list | difference((worker_existing_node.metadata.labels | default({})).keys() | list) | length > 0)
+
+        - name: Wait until the node is Ready
+          ansible.builtin.command:
+            argv: [kubectl, --kubeconfig=/etc/kubernetes/admin.conf, wait, --for=condition=Ready, "node/{{ inventory_hostname }}", --timeout=10m]
+          delegate_to: "{{ worker_primary }}"
+          changed_when: false
+
+        - name: Verify Cilium and the node exporter if monitoring is installed
+          ansible.builtin.include_tasks: ../tasks/verify-worker-daemon.yml
+          loop:
+            - namespace: kube-system
+              daemonset: cilium
+              selector: k8s-app=cilium
+              required: true
+            - namespace: monitoring
+              daemonset: airgap-node-exporter
+              selector: app.kubernetes.io/name=prometheus-node-exporter
+              required: false
+          loop_control:
+            loop_var: worker_daemon
+  handlers:
+    - ansible.builtin.import_tasks: ../tasks/node-handlers.yml

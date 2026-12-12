@@ -72,6 +72,51 @@ PY
     fi
   done
   echo 'Inventory preflight for 1/3/5 control-plane nodes and rejection of 2: OK'
+
+  # The expansion dry run exercises live-read tasks with a fake API. Never invoke
+  # the real kubectl or kubeadm, or install packages on the test host.
+  mkdir "${test_root}/bin"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'if [[ " $* " == *" get daemonset cilium "* ]]; then echo daemonset.apps/cilium; exit 0; fi' \
+    'if [[ " $* " == *" get node worker-dc2-01 "* ]]; then exit 0; fi' \
+    'exit 9' > "${test_root}/bin/kubectl"
+  # shellcheck disable=SC2016 # The generated script expands this at runtime.
+  printf '%s\n' '#!/usr/bin/env bash' 'echo invoked > "$TEST_KUBEADM_LOG"; exit 9' > "${test_root}/bin/kubeadm"
+  chmod +x "${test_root}/bin/"*
+  python3 - "${inventory}" <<'PY'
+import pathlib, sys, yaml
+path = pathlib.Path(sys.argv[1])
+inv = yaml.safe_load(path.read_text())
+inv['all']['vars'].update(ansible_connection='local', ansible_become=False, ansible_python_interpreter=sys.executable)
+inv['all']['children']['workers']['children'] = {'workers_dc2': {
+    'vars': {'worker_zone': 'dc2'},
+    'hosts': {'worker-dc2-01': {'ansible_host': '10.20.0.21',
+                               'worker_labels': {'placement.airgap.io/workload': 'stateful'}}},
+}}
+path.write_text(yaml.safe_dump(inv))
+PY
+  expansion_check() {
+    PATH="${test_root}/bin:${PATH}" TEST_KUBEADM_LOG="${test_root}/kubeadm.log" \
+    ANSIBLE_CONFIG="${test_root}/data/deploy/ansible/ansible.cfg" ansible-playbook \
+      -i "${inventory}" "${test_root}/data/deploy/ansible/playbooks/add-workers.yml" \
+      -e "data_dir=${test_root}/data" -e "worker_target=$1" --check "${@:2}"
+  }
+  expansion_check workers_dc2 > "${test_root}/expansion.log" 2>&1 || {
+    tail -80 "${test_root}/expansion.log" >&2; exit 1;
+  }
+  grep -q 'Prepare and join new worker worker-dc2-01 in dc2' "${test_root}/expansion.log"
+  grep -Fq 'placement.airgap.io/workload' "${test_root}/expansion.log"
+  grep -q 'stateful' "${test_root}/expansion.log"
+  if expansion_check workers_dc2 -e '{"worker_labels":{"topology.kubernetes.io/zone":"dc3"}}' > "${test_root}/expansion.log" 2>&1 ||
+     ! grep -q 'Set the standard zone via worker_zone' "${test_root}/expansion.log"; then
+    tail -80 "${test_root}/expansion.log" >&2; exit 1
+  fi
+  if expansion_check control_plane > "${test_root}/expansion.log" 2>&1 ||
+     ! grep -q 'Set worker_target to a nonempty workers_' "${test_root}/expansion.log"; then
+    tail -80 "${test_root}/expansion.log" >&2; exit 1
+  fi
+  [[ ! -e "${test_root}/kubeadm.log" ]]
+  echo 'Worker expansion dry run with custom labels and reserved-label/control-plane target rejection: OK'
 fi
 # A corrupt transfer must be rejected.
 printf 'corrupt\n' >> "${test_root}/data/tools/kubeadm"

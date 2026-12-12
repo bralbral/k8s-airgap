@@ -37,6 +37,16 @@ assert agent['storageSpec']['volumeClaimTemplate']['spec']['storageClassName'] =
 stack = read('deploy/platform/charts/values/kube-prometheus-stack.yaml')
 assert stack['prometheus']['agentMode'] and stack['crds']['enabled']
 assert not stack['grafana']['enabled'] and not stack['alertmanager']['enabled']
+assert stack['kube-state-metrics']['metricLabelsAllowlist'] == ['nodes=[topology.kubernetes.io/zone,placement.airgap.io/workload]']
+join = yaml.safe_load(env.from_string((ROOT / 'deploy/ansible/templates/kubeadm-worker-join.yaml.j2').read_text()).render(
+    control_plane_endpoint='api.cluster.example.internal:6443', inventory_hostname='worker-dc2-01',
+    ansible_host='10.20.0.21', worker_node_ip='10.20.1.21', worker_bootstrap_token='abcdef.0123456789abcdef',
+    worker_ca_hash='sha256:' + 'a' * 64,
+    worker_taints=[{'key': 'dedicated', 'value': 'monitoring', 'effect': 'NoSchedule'}],
+))
+assert join['kind'] == 'JoinConfiguration' and 'controlPlane' not in join
+assert join['nodeRegistration']['kubeletExtraArgs'] == [{'name': 'node-ip', 'value': '10.20.1.21'}]
+assert join['nodeRegistration']['taints'] == [{'key': 'dedicated', 'value': 'monitoring', 'effect': 'NoSchedule'}]
 service = yaml.safe_load(env.from_string((ROOT / 'deploy/ansible/templates/argocd-service.yaml.j2').read_text()).render(**values))
 assert service['spec']['type'] == 'LoadBalancer'
 assert service['spec']['allocateLoadBalancerNodePorts'] is False
@@ -87,4 +97,10 @@ assert set(module.walk({'args': ['--prometheus-config-reloader=' + reloader]})) 
 assert yaml.load('enum: [=]', Loader=module.ManifestLoader)['enum'] == ['=']
 for path in (ROOT / 'deploy/infrastructure/monitoring/dashboards').glob('*.json'):
     json.loads(path.read_text())
+fleet = json.loads((ROOT / 'deploy/infrastructure/monitoring/dashboards/nodes.json').read_text())
+assert fleet['uid'] == 'airgap-node-fleet'
+assert {v['name'] for v in fleet['templating']['list']} == {'datasource', 'cluster', 'node'}
+fleet_queries = ' '.join(panel['targets'][0]['expr'] for panel in fleet['panels'])
+for required in ('kube_node_spec_taint', 'kube_node_status_condition', 'kube_node_spec_unschedulable', 'label_topology_kubernetes_io_zone', 'label_placement_airgap_io_workload'):
+    assert required in fleet_queries, required
 print('Configuration and offline wiring: OK')
