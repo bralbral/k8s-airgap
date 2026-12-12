@@ -185,6 +185,8 @@ Keep the inventory next to `inventory/group_vars/`, or copy that directory along
 
 The automated preflight checks the inventory and artifact pins. It cannot prove DNS, load-balancer health, firewall rules, or quorum. Test those separately. Block public egress at the network boundary, but keep the nodes' internal routing intact. With kube-proxy, locally generated traffic (for example Cilium reaching the Kubernetes API Service) still needs a routable Service CIDR or a default route toward an internal gateway before the Service rules can translate it. Configure a reachable internal DNS resolver on every node; a resolver configuration with no `nameserver` entries prevents kubeadm's default CoreDNS forwarding configuration from starting. Three VMs on a single hypervisor are a lab, not infrastructure HA. To tolerate failure of a physical host, place control-plane members and the API load balancer across independent failure domains. The optional local-path storage is node-local and is not HA.
 
+For recovery, see [Back up stacked etcd to external S3](docs/etcd-backups.md). These snapshots protect Kubernetes API state, not data on persistent volumes or external databases.
+
 ## 4. Deploy in stages
 
 For three control planes in one site and later workers in other data centers, see the [site expansion runbook](docs/site-expansion.md). Use `add-workers.yml` with an explicit `worker_target=workers_<site>` rather than running the cluster bootstrap again.
@@ -247,6 +249,86 @@ kubectl -n argocd port-forward svc/argocd-server 8443:443
 ```
 
 Create an Argo CD Project and Application for your **internal** Git endpoint, install the repo CA/credentials as appropriate, and make sure application images and OCI dependencies are imported before sync. `deploy/argocd/airgap-demo.yaml` is a public-Git lab example, **not** applied by the playbooks. Rewrite both its project allowlist and `repoURL` before using it in a private network. Manage workloads with Argo CD after bootstrap.
+
+### Airflow 3.4.1 through Argo CD
+
+This is an optional application, not part of cluster bootstrap. The [Airflow example values](deploy/argocd/apps/airflow/values.yaml) pin **Airflow 3.4.1**, and the [wrapper chart](deploy/argocd/apps/airflow/Chart.yaml) pins the official **Helm chart 1.22.0**. The API/UI, scheduler, DAG processor, triggerer, migration jobs and task Pods run **inside Kubernetes**. The **metadata PostgreSQL database runs outside the cluster**. `KubernetesExecutor` starts a Pod for each task; `KubernetesPodOperator` can launch a separate workload Pod from that task. There is no in-cluster PostgreSQL, Redis, PgBouncer or Celery worker fleet.
+
+#### 1. Prepare the chart and images
+
+On a connected machine, from a checkout of this repository, download the pinned chart and the amd64 Airflow image:
+
+```bash
+app=deploy/argocd/apps/airflow
+mkdir -p "$app/charts"
+helm pull airflow --repo https://airflow.apache.org --version 1.22.0 \
+  --destination "$app/charts"
+crane pull --platform linux/amd64 docker.io/apache/airflow:3.4.1 airflow-3.4.1-amd64.tar
+```
+
+Transfer the artifacts into the private network. In the **internal Git checkout that Argo CD reads**, put `airflow-1.22.0.tgz` under `deploy/argocd/apps/airflow/charts/` and add it with `git add -f deploy/argocd/apps/airflow/charts/airflow-1.22.0.tgz` (chart archives are ignored by default). Commit and push the example and vendored dependency to internal Git. Do not rely on Argo CD fetching Helm dependencies from the public chart repository.
+
+After logging in to Harbor as in [the import steps](#harbor-cluster-images-and-charts), push the image into the `docker` mirror project:
+
+```bash
+"$DATA_DIR/tools/crane" push airflow-3.4.1-amd64.tar \
+  "$HARBOR/docker/apache/airflow:3.4.1"
+```
+
+The example keeps the upstream image name in Helm values and uses the nodes' Harbor mirror configuration. The smoke DAG also uses `docker.io/library/busybox:1.37.0`, already present in the standard bundle's image import. Mirror any additional images before referencing them in DAGs. For an HTTP-only lab registry pass `--insecure` to `crane push`; do not use it with a production HTTPS registry.
+
+#### 2. Connect the external database and create Secrets
+
+Provision a dedicated PostgreSQL database and a non-superuser login that owns it and can run Airflow migrations. Allow Airflow Pods to reach that database over the private network. Use TLS with server verification and the database CA in production. The smoke deployment was tested against an external PostgreSQL 17 instance. Before upgrading, back up the database: Argo runs the migration Job during sync.
+
+The following creates the namespace and the three Secrets expected by the chart. Enter the full SQLAlchemy URL, for example `postgresql://airflow:<url-encoded-password>@postgres.example.internal:5432/airflow`; add your site's TLS options. The command assumes a fresh install; reuse existing keys on subsequent syncs, and never commit these values to Git.
+
+```bash
+(
+set -e
+umask 077
+kubectl create namespace airflow
+secret_dir=$(mktemp -d)
+trap 'rm -rf -- "$secret_dir"' EXIT
+python3 - "$secret_dir" <<'PY'
+import base64, getpass, pathlib, secrets, sys
+root = pathlib.Path(sys.argv[1])
+values = {
+    'connection': getpass.getpass('Airflow metadata database URL: '),
+    'fernet-key': base64.urlsafe_b64encode(secrets.token_bytes(32)).decode(),
+    'jwt-secret': secrets.token_hex(32),
+    'api-secret-key': secrets.token_hex(32),
+    'admin-password': getpass.getpass('Initial Airflow admin password: '),
+}
+if not values['connection'] or not values['admin-password']:
+    raise SystemExit('The database URL and admin password are required.')
+for name, value in values.items():
+    (root / name).write_text(value)
+PY
+kubectl -n airflow create secret generic airflow-metadata --from-file="$secret_dir/connection"
+kubectl -n airflow create secret generic airflow-crypto \
+  --from-file="$secret_dir/fernet-key" --from-file="$secret_dir/jwt-secret" \
+  --from-file="$secret_dir/api-secret-key"
+kubectl -n airflow create secret generic airflow-admin --from-file="$secret_dir/admin-password"
+)
+```
+
+For an existing secret-management system, provision the same Secret names and keys through that system instead. The chart's initial-user Job creates the `admin` login once; changing the bootstrap Secret does not reset an existing account's password.
+
+#### 3. Sync and verify
+
+Copy [`airflow.example.yaml`](deploy/argocd/airflow.example.yaml) to `airflow-site.yaml`, set `spec.source.repoURL` to your internal Git repository, and set its revision and Argo CD project. Make sure Argo has Git access and the project allows the `airflow` namespace. The example places Airflow on nodes labeled `node-role.kubernetes.io/worker`. If you skipped `install-storage.yml`, label the intended bootstrap workers yourself or change `airflow.nodeSelector` in the example values.
+
+```bash
+kubectl apply -f airflow-site.yaml
+kubectl -n argocd get application airflow
+kubectl -n airflow get jobs,pods
+kubectl -n airflow port-forward svc/airflow-api-server 18088:8080
+```
+
+Open <http://127.0.0.1:18088> and sign in as `admin` with the initial password. In Argo CD, verify **Synced / Healthy**, a completed database migration Job and a completed initial-user Job. Trigger `airgap_kpo_smoke` from the Airflow UI; a successful run creates both an executor task Pod and a separate BusyBox Pod that prints `airflow-kubernetes-pod-operator-ok`.
+
+This is a smoke-test configuration: the DAG comes from a ConfigMap and the example keeps completed task Pods for inspection. Before running normal workloads, replace the sample with your DAG delivery mechanism, enable task Pod cleanup, and configure durable task logs. The example exposes only a `ClusterIP`; use a private TLS ingress if you need shared UI access.
 
 ## 5. Optional local lab and repository checks
 

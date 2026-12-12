@@ -1,0 +1,27 @@
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: airflow
+  namespace: argocd
+spec:
+  # Use a scoped AppProject for a shared Argo CD installation.
+  project: default
+  source:
+    repoURL: https://git.example.internal/platform/k8s-airgapped.git
+    targetRevision: main
+    path: deploy/argocd/apps/airflow
+    helm:
+      releaseName: airflow
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: airflow
+  syncPolicy:
+    automated:
+      selfHeal: true
+    retry:
+      limit: 3
+      backoff:
+        duration: 15s
+        factor: 2
+        maxDuration: 2m

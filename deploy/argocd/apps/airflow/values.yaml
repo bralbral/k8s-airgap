@@ -1,0 +1,94 @@
+airflow:
+  airflowVersion: '3.4.1'
+  defaultAirflowRepository: docker.io/apache/airflow
+  defaultAirflowTag: '3.4.1'
+  useStandardNaming: true
+  executor: KubernetesExecutor
+  allowPodLaunching: true
+  postgresql:
+    enabled: false
+  redis:
+    enabled: false
+  pgbouncer:
+    enabled: false
+  statsd:
+    enabled: false
+  data:
+    metadataSecretName: airflow-metadata
+  fernetKeySecretName: airflow-crypto
+  apiSecretKeySecretName: airflow-crypto
+  jwtSecretName: airflow-crypto
+  nodeSelector:
+    node-role.kubernetes.io/worker: ''
+  env:
+    - name: AIRFLOW__CORE__LOAD_EXAMPLES
+      value: 'False'
+  config:
+    core:
+      parallelism: '2'
+    scheduler:
+      parsing_processes: '1'
+    dag_processor:
+      parsing_processes: '1'
+    api:
+      workers: '1'
+    kubernetes_executor:
+      delete_worker_pods: 'False'
+  migrateDatabaseJob:
+    useHelmHooks: false
+    applyCustomEnv: false
+    ttlSecondsAfterFinished: null
+    jobAnnotations:
+      argocd.argoproj.io/hook: Sync
+      argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+  createUserJob:
+    useHelmHooks: false
+    applyCustomEnv: false
+    ttlSecondsAfterFinished: null
+    jobAnnotations:
+      argocd.argoproj.io/hook: PostSync
+      argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    env:
+      - name: SMOKE_ADMIN_PASSWORD
+        valueFrom:
+          secretKeyRef:
+            name: airflow-admin
+            key: admin-password
+    args:
+      - bash
+      - -ec
+      - |
+        set -o pipefail
+        exists=$(airflow users list --output json | python -c 'import json, sys; print(any(u["username"] == "admin" for u in json.load(sys.stdin)))')
+        if [ "$exists" != True ]; then
+          airflow users create --username admin --firstname Lab --lastname Admin --role Admin \
+            --email airflow-admin@example.invalid --password "$SMOKE_ADMIN_PASSWORD"
+        fi
+  apiServer:
+    resources:
+      requests: {cpu: 100m, memory: 256Mi}
+    service:
+      type: ClusterIP
+  scheduler:
+    resources:
+      requests: {cpu: 100m, memory: 256Mi}
+  dagProcessor:
+    resources:
+      requests: {cpu: 100m, memory: 256Mi}
+  triggerer:
+    persistence:
+      enabled: false
+    resources:
+      requests: {cpu: 50m, memory: 128Mi}
+  workers:
+    kubernetes:
+      resources:
+        requests: {cpu: 50m, memory: 192Mi}
+  volumes:
+    - name: smoke-dag
+      configMap:
+        name: airflow-smoke-dag
+  volumeMounts:
+    - name: smoke-dag
+      mountPath: /opt/airflow/dags
+      readOnly: true

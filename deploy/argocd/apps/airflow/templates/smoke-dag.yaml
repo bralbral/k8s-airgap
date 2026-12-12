@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: airflow-smoke-dag
+data:
+  airgap_kpo_smoke.py: |
+    from datetime import datetime, timezone
+    from airflow.sdk import DAG
+    from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator
+
+    with DAG(
+        dag_id="airgap_kpo_smoke",
+        schedule=None,
+        start_date=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        catchup=False,
+        is_paused_upon_creation=False,
+    ):
+        KubernetesPodOperator(
+            task_id="run_busybox",
+            name="airflow-kpo-smoke",
+            namespace="airflow",
+            image="docker.io/library/busybox:1.37.0",
+            cmds=["sh", "-c"],
+            arguments=["echo airflow-kubernetes-pod-operator-ok"],
+            get_logs=True,
+            on_finish_action="keep_pod",
+        )
